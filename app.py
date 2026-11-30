@@ -3,11 +3,12 @@ import io
 import os
 from pathlib import Path
 import re
+from threading import Lock, Thread
 from urllib.parse import urlparse
 import warnings
 
 from dotenv import load_dotenv
-from flask import Flask, Response, flash, redirect, render_template, request
+from flask import Flask, Response, flash, jsonify, redirect, render_template, request
 
 from scripts.seed_db import seed_sample_events
 from src.collectors import extract_uploaded_document_text
@@ -31,6 +32,40 @@ app.config["MAX_CONTENT_LENGTH"] = settings.max_upload_bytes
 
 REGIONS: list[RegionType] = ["US", "KSA", "UAE", "India", "Japan"]
 db = IntelDatabase(db_path=settings.db_path)
+scan_lock = Lock()
+active_scan_id: int | None = None
+
+
+def _run_scan_in_background(
+    run_id: int,
+    run_type: str,
+    lookback_days: int,
+    force_baseline: bool,
+) -> None:
+    global active_scan_id
+    try:
+        run_competitor_scan(
+            db=db,
+            run_type=run_type,
+            lookback_days=lookback_days,
+            force_baseline=force_baseline,
+            run_id=run_id,
+        )
+    except Exception:
+        logger.exception("Background scan failed unexpectedly run_id=%d", run_id)
+        db.finish_run_log(
+            run_id=run_id,
+            articles_fetched=0,
+            events_inserted=0,
+            duplicates_skipped=0,
+            llm_calls_used=0,
+            status="FAILED",
+            notes="Unexpected error while running the scan.",
+        )
+    finally:
+        with scan_lock:
+            if active_scan_id == run_id:
+                active_scan_id = None
 
 
 def _is_safe_http_url(url: str) -> bool:
@@ -149,27 +184,46 @@ def export_signals_csv():
 
 @app.post("/scan")
 def trigger_scan():
+    global active_scan_id
     force_baseline = request.form.get("force_baseline", "1") == "1"
-    last_date = db.get_last_run_date()
     effective_lookback = max(settings.baseline_lookback_days, 30)
-    summary = run_competitor_scan(
-        db=db,
-        run_type="BASELINE_SCAN" if force_baseline else "INCREMENTAL_SCAN",
-        lookback_days=effective_lookback,
-        force_baseline=force_baseline,
-    )
-    if summary.get("status") == "COMPLETED":
-        scope_note = f"full {effective_lookback}-day baseline window" if force_baseline else f"since last run ({last_date or 'baseline'})"
-        flash(
-            f"Scan complete ({scope_note}): fetched {summary.get('articles_fetched', 0)}, "
-            f"inserted {summary.get('events_inserted', 0)}, "
-            f"duplicates skipped {summary.get('duplicates_skipped', 0)}. "
-            f"0 fetched usually means no new items appeared in the window or feed sources returned none.",
-            "success",
+    with scan_lock:
+        if active_scan_id is not None:
+            return jsonify({"error": "A scan is already running.", "run_id": active_scan_id}), 409
+
+        run_type = "BASELINE_SCAN" if force_baseline else "INCREMENTAL_SCAN"
+        run_id = db.start_run_log(run_type=run_type)
+        active_scan_id = run_id
+        worker = Thread(
+            target=_run_scan_in_background,
+            args=(run_id, run_type, effective_lookback, force_baseline),
+            daemon=True,
         )
-    else:
-        flash(f"Scan finished with status {summary.get('status')}: {summary.get('error', '')}", "warning")
-    return redirect("/")
+        try:
+            worker.start()
+        except Exception:
+            active_scan_id = None
+            db.finish_run_log(
+                run_id=run_id,
+                articles_fetched=0,
+                events_inserted=0,
+                duplicates_skipped=0,
+                llm_calls_used=0,
+                status="FAILED",
+                notes="Could not start the background scan.",
+            )
+            logger.exception("Could not start background scan run_id=%d", run_id)
+            return jsonify({"error": "Could not start the scan."}), 500
+
+    return jsonify({"run_id": run_id}), 202
+
+
+@app.get("/scan/status/<int:run_id>")
+def scan_status(run_id: int):
+    status = db.get_run_status(run_id)
+    if status is None:
+        return jsonify({"error": "Scan not found."}), 404
+    return jsonify(status)
 
 
 @app.post("/seed")

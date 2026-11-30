@@ -153,10 +153,18 @@ class IntelDatabase:
                         duplicates_skipped INTEGER NOT NULL DEFAULT 0,
                         llm_calls_used INTEGER NOT NULL DEFAULT 0,
                         status TEXT NOT NULL DEFAULT 'RUNNING',
+                        current_stage TEXT NOT NULL DEFAULT 'Starting scan',
                         notes TEXT NOT NULL DEFAULT ''
                     );
                     """
                 )
+                run_log_columns = {
+                    row["name"] for row in conn.execute("PRAGMA table_info(run_logs)").fetchall()
+                }
+                if "current_stage" not in run_log_columns:
+                    conn.execute(
+                        "ALTER TABLE run_logs ADD COLUMN current_stage TEXT NOT NULL DEFAULT 'Starting scan'"
+                    )
         except Exception:
             logger.exception("Failed to initialize SQLite schema at %s", self.db_path)
             raise
@@ -475,6 +483,34 @@ class IntelDatabase:
             logger.exception("Failed starting run_log for run_type=%s", run_type)
             raise
 
+    def update_run_stage(self, run_id: int, stage: str) -> None:
+        try:
+            with self._connect(read_only=False) as conn:
+                conn.execute(
+                    "UPDATE run_logs SET current_stage = ? WHERE run_id = ? AND status = 'RUNNING'",
+                    (stage, run_id),
+                )
+            logger.info("Updated run_log run_id=%d stage=%s", run_id, stage)
+        except Exception:
+            logger.exception("Failed updating stage for run_log run_id=%d", run_id)
+            raise
+
+    def get_run_status(self, run_id: int) -> Optional[dict[str, Any]]:
+        try:
+            with self._connect(read_only=True) as conn:
+                row = conn.execute(
+                    """
+                    SELECT run_id, status, current_stage, articles_fetched, events_inserted,
+                           duplicates_skipped, notes
+                    FROM run_logs WHERE run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchone()
+            return dict(row) if row else None
+        except Exception:
+            logger.exception("Failed fetching status for run_log run_id=%d", run_id)
+            raise
+
     def finish_run_log(
         self,
         run_id: int,
@@ -492,7 +528,7 @@ class IntelDatabase:
                     """
                     UPDATE run_logs
                     SET finished_at = ?, articles_fetched = ?, events_inserted = ?,
-                        duplicates_skipped = ?, llm_calls_used = ?, status = ?, notes = ?
+                        duplicates_skipped = ?, llm_calls_used = ?, status = ?, current_stage = ?, notes = ?
                     WHERE run_id = ?
                     """,
                     (
@@ -502,6 +538,7 @@ class IntelDatabase:
                         duplicates_skipped,
                         llm_calls_used,
                         status,
+                        "Completed" if status == "COMPLETED" else "Failed",
                         notes,
                         run_id,
                     ),

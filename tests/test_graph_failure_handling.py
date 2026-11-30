@@ -11,6 +11,9 @@ class _FakeDatabase:
         self.seen: set[str] = set()
         self.events = []
 
+    def update_run_stage(self, run_id: int, stage: str) -> None:
+        pass
+
     def is_url_seen(self, url: str) -> bool:
         return url in self.seen
 

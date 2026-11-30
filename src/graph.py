@@ -81,6 +81,7 @@ def _build_event_embedding_text(event: IntelEvent) -> str:
 
 
 def _node_collect(state: ScanState, db: IntelDatabase) -> dict[str, Any]:
+    db.update_run_stage(state["run_id"], "Collecting competitor news")
     competitors = db.get_active_competitors()
     if not competitors:
         logger.warning("[Scan #%d | Collect] No active competitors found in watchlist; skipping collection.", state["run_id"])
@@ -120,6 +121,7 @@ def _node_gate_and_dedupe(
     db: IntelDatabase,
     llm: LLMClient,
 ) -> dict[str, Any]:
+    db.update_run_stage(state["run_id"], "Checking relevance and duplicates")
     raw_articles = state.get("raw_articles", [])
     if not raw_articles:
         logger.info("[Scan #%d | Gate & Dedupe] No raw articles to screen.", state["run_id"])
@@ -262,6 +264,7 @@ def _node_extract_and_store(
     db: IntelDatabase,
     llm: LLMClient,
 ) -> dict[str, Any]:
+    db.update_run_stage(state["run_id"], "Extracting and saving signals")
     gated = state.get("gated_articles", [])
     if not gated:
         logger.info("[Scan #%d | Extract & Store] No gated articles to extract.", state["run_id"])
@@ -378,10 +381,11 @@ def run_competitor_scan(
     run_type: str = "INCREMENTAL_SCAN",
     lookback_days: int = settings.baseline_lookback_days,
     force_baseline: bool = False,
+    run_id: Optional[int] = None,
 ) -> dict[str, Any]:
     client = llm or LLMClient()
     client.reset_call_counter()
-    run_id = db.start_run_log(run_type=run_type)
+    run_id = run_id if run_id is not None else db.start_run_log(run_type=run_type)
     logger.info(
         "[Scan #%d | Start] run_type=%s force_baseline=%s lookback_days=%d",
         run_id,

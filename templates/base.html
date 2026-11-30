@@ -461,7 +461,7 @@
         </div>
 
         <div class="action-item">
-          <form method="post" action="/scan" data-loading-title="Scanning Competitor Feeds Since Last Scan..." data-loading-detail="Incremental scan checks updates from the last completed run date and runs dedupe + grounding checks.">
+          <form method="post" action="/scan" data-scan-form data-loading-title="Scanning Competitor Feeds Since Last Scan..." data-loading-detail="Incremental scan checks updates from the last completed run date and runs dedupe + grounding checks.">
             <button class="btn btn-primary" type="submit" title="Fetches new competitor updates since the last scan date, filters duplicates, and checks numbers.">
               Scan Since Last Run
             </button>
@@ -506,6 +506,7 @@
       const detailEl = document.getElementById("loadingDetail");
       const closeBtn = document.getElementById("dismissOverlayBtn");
       let slowTimer = null;
+      let scanFinished = false;
 
       function hideOverlay() {
         if (slowTimer) {
@@ -516,13 +517,20 @@
       }
 
       if (closeBtn) {
-        closeBtn.addEventListener("click", hideOverlay);
+        closeBtn.addEventListener("click", () => {
+          if (scanFinished) {
+            window.location.reload();
+            return;
+          }
+          hideOverlay();
+        });
       }
 
       window.addEventListener("pageshow", hideOverlay);
 
       document.querySelectorAll("form").forEach((form) => {
         form.addEventListener("submit", () => {
+          if (form.hasAttribute("data-scan-form")) return;
           if (!overlay) return;
           const t = form.getAttribute("data-loading-title") || "Processing request...";
           const d = form.getAttribute("data-loading-detail") || "Running pipeline steps and updating SQLite.";
@@ -538,6 +546,68 @@
           }, 15000);
         });
       });
+
+      const scanForm = document.querySelector("[data-scan-form]");
+      if (scanForm) {
+        scanForm.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          if (!overlay) return;
+          scanFinished = false;
+          if (closeBtn) closeBtn.textContent = "Hide (scan continues)";
+          if (titleEl) titleEl.textContent = "Starting competitor scan...";
+          if (detailEl) detailEl.textContent = "Connecting to the scan workflow.";
+          overlay.classList.add("active");
+
+          try {
+            const startResponse = await fetch(scanForm.action, {
+              method: "POST",
+              body: new FormData(scanForm),
+            });
+            const startData = await startResponse.json();
+            if (!startResponse.ok) {
+              throw new Error(startData.error || "Could not start the scan.");
+            }
+
+            const pollStatus = async () => {
+              try {
+                const response = await fetch(`/scan/status/${startData.run_id}`);
+                const scan = await response.json();
+                if (!response.ok) throw new Error(scan.error || "Could not read scan status.");
+
+                if (scan.status === "RUNNING") {
+                  if (detailEl) detailEl.textContent = scan.current_stage || "Working...";
+                  window.setTimeout(pollStatus, 1000);
+                  return;
+                }
+
+                scanFinished = true;
+                if (closeBtn) closeBtn.textContent = "Refresh page";
+                if (scan.status === "COMPLETED") {
+                  if (titleEl) titleEl.textContent = "Scan complete";
+                  if (detailEl) {
+                    detailEl.textContent = `Fetched ${scan.articles_fetched}, added ${scan.events_inserted}, duplicates skipped ${scan.duplicates_skipped}.`;
+                  }
+                } else {
+                  if (titleEl) titleEl.textContent = "Scan failed";
+                  if (detailEl) detailEl.textContent = scan.notes || "The scan could not be completed.";
+                }
+              } catch (error) {
+                scanFinished = true;
+                if (closeBtn) closeBtn.textContent = "Close";
+                if (titleEl) titleEl.textContent = "Unable to read scan status";
+                if (detailEl) detailEl.textContent = error.message || "An unexpected error occurred.";
+              }
+            };
+
+            window.setTimeout(pollStatus, 500);
+          } catch (error) {
+            scanFinished = true;
+            if (closeBtn) closeBtn.textContent = "Close";
+            if (titleEl) titleEl.textContent = "Unable to run scan";
+            if (detailEl) detailEl.textContent = error.message || "An unexpected error occurred.";
+          }
+        });
+      }
     })();
   </script>
 </body>
