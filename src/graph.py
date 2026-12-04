@@ -521,15 +521,16 @@ def run_hybrid_qa(
     fts_ids = [eid for eid in db.fts_search_ids(sem_query, limit=25) if eid in by_id]
 
     q_vec = embed_single(sem_query)
-    cand_vecs = [
-        np.array(
-            embed_single(f"{r['company']} {r['title']} {r['executive_summary']}"),
-            dtype=np.float32,
-        )
-        for r in candidate_rows[:40]
+    candidate_ids = [int(r["event_id"]) for r in candidate_rows]
+    stored_embeddings = db.get_embeddings_by_ids(candidate_ids)
+    vector_candidates = [
+        event_id
+        for event_id in candidate_ids
+        if event_id in stored_embeddings
     ]
+    cand_vecs = [stored_embeddings[event_id] for event_id in vector_candidates]
     vec_ids_scored = sorted(
-        zip([int(r["event_id"]) for r in candidate_rows[:40]], cosine_similarities(q_vec, cand_vecs)),
+        zip(vector_candidates, cosine_similarities(q_vec, cand_vecs)),
         key=lambda pair: pair[1],
         reverse=True,
     )

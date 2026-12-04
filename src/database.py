@@ -344,6 +344,30 @@ class IntelDatabase:
             logger.exception("Failed to load recent candidate embeddings")
         return results
 
+    def get_embeddings_by_ids(self, event_ids: list[int]) -> dict[int, np.ndarray]:
+        if not event_ids:
+            return {}
+
+        placeholders = ",".join("?" for _ in event_ids)
+        results: dict[int, np.ndarray] = {}
+        try:
+            with self._connect(read_only=True) as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT event_id, embedding_json
+                    FROM intel_events
+                    WHERE event_id IN ({placeholders})
+                    """,
+                    event_ids,
+                ).fetchall()
+                for row in rows:
+                    vec = json.loads(row["embedding_json"] or "[]")
+                    if vec:
+                        results[int(row["event_id"])] = np.array(vec, dtype=np.float32)
+        except Exception:
+            logger.exception("Failed to load embeddings for %d candidate events", len(event_ids))
+        return results
+
     def query_events(
         self,
         regions: Optional[list[str]] = None,
