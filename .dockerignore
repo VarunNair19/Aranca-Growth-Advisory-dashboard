@@ -1,0 +1,14 @@
+.env
+.git
+.idea
+.venv
+venv
+__pycache__
+*.py[cod]
+*.mp4
+.pytest_cache
+cache
+logs
+data/*.db*
+tests
+eval

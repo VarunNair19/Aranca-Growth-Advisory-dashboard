@@ -195,7 +195,9 @@ retried individually so one incomplete batch does not silently drop an article.
 
 * **Local / Internal Team Setup:** Ideal for running locally or on a small internal VM because it uses local SQLite storage and local sentence-transformer embeddings (`all-MiniLM-L6-v2`) with no external vector database required.
 
-* **Cloud Deployment:** When deploying to a cloud platform (such as Render, Railway, or a Linux VM), run with a production WSGI server (e.g., `gunicorn app:app`), configure environment variables in the hosting dashboard, and attach persistent disk storage so SQLite records and logs persist across restarts or redeploys.
+* **Railway deployment:** Railway can build the included `Dockerfile` directly. Set your LLM API keys, `PRIMARY_LLM_PROVIDER`, model settings, and a strong `FLASK_SECRET_KEY` as Railway variables—never commit `.env`. Attach a Railway volume at `/data`; the Docker image sets `DB_PATH=/data/intel.db`, so the SQLite database persists across restarts and deployments. The Aranca profile and competitor-list JSON files remain in the image under `/app/seed_data`, separate from the mounted database. On a new volume, initialize the profile and competitor watchlist once with `python -m scripts.seed_db --skip-live-aranca` (optionally add `--seed-samples` for demo data). Run this in the service shell after deployment, not at every server start. Railway supplies `PORT`; the container binds to it and runs one Gunicorn worker for SQLite safety.
+
+* **Other cloud deployments:** Use a production WSGI server (e.g., `gunicorn app:app`), configure environment variables in the hosting dashboard, and attach persistent storage for the SQLite database and logs.
 
 * **Testing a feature branch online:** Push the branch to GitHub and configure your hosting provider to deploy that branch as a separate preview/staging service. Keep production connected to `main`, and give the preview its own environment variables and database storage. GitHub Pages cannot run this Flask application; it hosts static files only.
 
