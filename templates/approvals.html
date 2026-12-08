@@ -22,53 +22,124 @@
   </div>
 
   <div class="btn-row">
-    <a class="btn{% if status_filter == 'PENDING_REVIEW' %} btn-primary{% endif %}" href="/approvals?status=PENDING_REVIEW">Pending Review ({{ pending_count }})</a>
-    <a class="btn{% if status_filter == 'APPROVED' %} btn-primary{% endif %}" href="/approvals?status=APPROVED">Approved ({{ approved_count }})</a>
-    <a class="btn{% if status_filter == 'ALL' %} btn-primary{% endif %}" href="/approvals?status=ALL">All Active</a>
+    <a class="btn{% if review_view != 'duplicates' %} btn-primary{% endif %}" href="/approvals?view=events&amp;status=PENDING_REVIEW">
+      Event reviews ({{ pending_count }})
+    </a>
+    <a class="btn{% if review_view == 'duplicates' %} btn-primary{% endif %}" href="/approvals?view=duplicates">
+      Possible duplicate articles ({{ duplicate_review_count }})
+    </a>
   </div>
 </div>
 
-{% if not events %}
-  <div class="panel"><p class="help-text">No signals are currently in this review queue.</p></div>
-{% endif %}
-
-{% for ev in events %}
+{% if review_view == 'duplicates' %}
   <div class="panel">
-    <div style="display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;">
-      <div>
-        <span class="pill{% if ev.review_status == 'PENDING_REVIEW' %} pill-pending{% else %} pill-approved{% endif %}">{{ ev.review_status }}</span>
-        <strong>{{ ev.company }}</strong> · <span class="muted">{{ ev.region }} · {{ ev.published_date }}</span>
-      </div>
-      <div style="display: flex; gap: 14px; align-items: center;">
-        <form method="post" action="/approvals/{{ ev.event_id }}" style="margin: 0;" data-loading-title="Updating Approval Status..." data-loading-detail="Saving review decision in SQLite.">
-          <input type="hidden" name="status" value="APPROVED">
-          <button class="btn btn-approve" type="submit">Approve</button>
-        </form>
-        <form method="post" action="/approvals/{{ ev.event_id }}" style="margin: 0;" data-loading-title="Updating Approval Status..." data-loading-detail="Saving review decision in SQLite.">
-          <input type="hidden" name="status" value="REJECTED">
-          <button class="btn btn-reject" type="submit">Reject</button>
-        </form>
-      </div>
-    </div>
-
-    <div class="panel-subtle" style="margin-top: 12px;">
-      <span class="muted">
-        <strong>Why this status:</strong>
-        {% if ev.review_status == 'PENDING_REVIEW' %}
-          Queued for manual check—either it came from a document upload or contains numbers/metrics that should be verified against the source before briefing use.
-        {% else %}
-          Marked as <strong>APPROVED</strong> for inclusion in active intelligence views and briefings.
-        {% endif %}
-      </span>
-    </div>
-
-    <h3 style="margin: 12px 0 6px; font-size: 1.05rem;">{{ ev.title }}</h3>
-    <p style="margin: 0 0 10px;">{{ ev.executive_summary }}</p>
-    <p style="margin: 0 0 12px;"><strong>Strategic Implication:</strong> {{ ev.strategic_implication }}</p>
-
-    {% if is_safe_http_url(ev.source_url) %}
-      <a class="btn" href="{{ ev.source_url }}" target="_blank" rel="noopener noreferrer">Verify Original Source ↗</a>
-    {% endif %}
+    <h2 class="section-title">Possible duplicate articles</h2>
+    <p class="help-text">
+      These articles have similar full text, but the system is not confident enough to merge them automatically.
+      Choose whether they are the same article or distinct coverage. Candidate events stay out of active views
+      until this decision is made.
+    </p>
   </div>
-{% endfor %}
+
+  {% if not duplicate_reviews %}
+    <div class="panel"><p class="help-text">No possible duplicate articles are waiting for review.</p></div>
+  {% endif %}
+
+  {% for review in duplicate_reviews %}
+    <div class="panel">
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+        <div>
+          <span class="pill pill-pending">POSSIBLE DUPLICATE</span>
+          <strong>{{ review.candidate_company }}</strong>
+          <span class="muted"> · {{ review.candidate_region }} · Similarity {{ (review.similarity * 100)|round(1) }}%</span>
+        </div>
+        <div class="btn-row" style="margin: 0;">
+          <form method="post" action="/approvals/duplicates/{{ review.review_id }}" style="margin: 0;">
+            <input type="hidden" name="decision" value="SAME_ARTICLE">
+            <button class="btn btn-approve" type="submit">Same article — merge copies</button>
+          </form>
+          <form method="post" action="/approvals/duplicates/{{ review.review_id }}" style="margin: 0;">
+            <input type="hidden" name="decision" value="DISTINCT_ARTICLES">
+            <button class="btn" type="submit">Different articles — keep both</button>
+          </form>
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; margin-top: 14px;">
+        <div class="panel-subtle">
+          <strong>New candidate · Reported date: {{ review.candidate_date or 'unavailable' }}</strong>
+          <h3 style="margin: 8px 0 6px; font-size: 1rem;">{{ review.candidate_title }}</h3>
+          <p>{{ review.candidate_summary }}</p>
+          {% if review.candidate_excerpt %}
+            <p class="muted"><strong>Extracted article text:</strong> {{ review.candidate_excerpt }}{% if review.candidate_excerpt|length >= 700 %}…{% endif %}</p>
+          {% endif %}
+          {% if is_safe_http_url(review.candidate_url) %}
+            <a class="btn" href="{{ review.candidate_url }}" target="_blank" rel="noopener noreferrer">Open candidate source ↗</a>
+          {% endif %}
+        </div>
+        <div class="panel-subtle">
+          <strong>Existing article · Reported date: {{ review.existing_date or 'unavailable' }}</strong>
+          <h3 style="margin: 8px 0 6px; font-size: 1rem;">{{ review.existing_title }}</h3>
+          <p>{{ review.existing_summary }}</p>
+          {% if review.existing_excerpt %}
+            <p class="muted"><strong>Stored article text:</strong> {{ review.existing_excerpt }}{% if review.existing_excerpt|length >= 700 %}…{% endif %}</p>
+          {% endif %}
+          {% if is_safe_http_url(review.existing_url) %}
+            <a class="btn" href="{{ review.existing_url }}" target="_blank" rel="noopener noreferrer">Open existing source ↗</a>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  {% endfor %}
+{% else %}
+  <div class="btn-row">
+    <a class="btn{% if status_filter == 'PENDING_REVIEW' %} btn-primary{% endif %}" href="/approvals?view=events&amp;status=PENDING_REVIEW">Pending Review ({{ pending_count }})</a>
+    <a class="btn{% if status_filter == 'APPROVED' %} btn-primary{% endif %}" href="/approvals?view=events&amp;status=APPROVED">Approved ({{ approved_count }})</a>
+    <a class="btn{% if status_filter == 'ALL' %} btn-primary{% endif %}" href="/approvals?view=events&amp;status=ALL">All Active</a>
+  </div>
+
+  {% if not events %}
+    <div class="panel"><p class="help-text">No signals are currently in this review queue.</p></div>
+  {% endif %}
+
+  {% for ev in events %}
+    <div class="panel">
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;">
+        <div>
+          <span class="pill{% if ev.review_status == 'PENDING_REVIEW' %} pill-pending{% else %} pill-approved{% endif %}">{{ ev.review_status }}</span>
+          <strong>{{ ev.company }}</strong> · <span class="muted">{{ ev.region }} · Reported date: {{ ev.published_date or 'unavailable' }}</span>
+        </div>
+        <div style="display: flex; gap: 14px; align-items: center;">
+          <form method="post" action="/approvals/{{ ev.event_id }}" style="margin: 0;" data-loading-title="Updating Approval Status..." data-loading-detail="Saving review decision in SQLite.">
+            <input type="hidden" name="status" value="APPROVED">
+            <button class="btn btn-approve" type="submit">Approve</button>
+          </form>
+          <form method="post" action="/approvals/{{ ev.event_id }}" style="margin: 0;" data-loading-title="Updating Approval Status..." data-loading-detail="Saving review decision in SQLite.">
+            <input type="hidden" name="status" value="REJECTED">
+            <button class="btn btn-reject" type="submit">Reject</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="panel-subtle" style="margin-top: 12px;">
+        <span class="muted">
+          <strong>Why this status:</strong>
+          {% if ev.review_status == 'PENDING_REVIEW' %}
+            Queued for manual check—either it came from a document upload or contains numbers/metrics that should be verified against the source before briefing use.
+          {% else %}
+            Marked as <strong>APPROVED</strong> for inclusion in active intelligence views and briefings.
+          {% endif %}
+        </span>
+      </div>
+
+      <h3 style="margin: 12px 0 6px; font-size: 1.05rem;">{{ ev.title }}</h3>
+      <p style="margin: 0 0 10px;">{{ ev.executive_summary }}</p>
+      <p style="margin: 0 0 12px;"><strong>Strategic Implication:</strong> {{ ev.strategic_implication }}</p>
+
+      {% if is_safe_http_url(ev.source_url) %}
+        <a class="btn" href="{{ ev.source_url }}" target="_blank" rel="noopener noreferrer">Verify Original Source ↗</a>
+      {% endif %}
+    </div>
+  {% endfor %}
+{% endif %}
 {% endblock %}

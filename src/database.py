@@ -123,6 +123,122 @@ class IntelDatabase:
                         first_seen_at TEXT NOT NULL
                     );
 
+                    CREATE TABLE IF NOT EXISTS article_contents (
+                        article_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        content_hash TEXT NOT NULL UNIQUE,
+                        normalized_text TEXT NOT NULL,
+                        text_length INTEGER NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS article_sources (
+                        source_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        article_id INTEGER REFERENCES article_contents(article_id) ON DELETE SET NULL,
+                        canonical_url TEXT NOT NULL UNIQUE,
+                        original_url TEXT NOT NULL,
+                        publisher_url TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        published_date TEXT NOT NULL,
+                        source_type TEXT NOT NULL,
+                        extraction_status TEXT NOT NULL,
+                        extraction_error TEXT NOT NULL DEFAULT '',
+                        fetched_at TEXT,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_article_sources_article
+                        ON article_sources(article_id);
+                    CREATE INDEX IF NOT EXISTS idx_article_sources_published
+                        ON article_sources(published_date);
+                    CREATE INDEX IF NOT EXISTS idx_article_sources_status
+                        ON article_sources(extraction_status);
+
+                    CREATE TABLE IF NOT EXISTS event_sources (
+                        event_id INTEGER NOT NULL REFERENCES intel_events(event_id) ON DELETE CASCADE,
+                        source_id INTEGER NOT NULL REFERENCES article_sources(source_id) ON DELETE CASCADE,
+                        PRIMARY KEY (event_id, source_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_event_sources_source
+                        ON event_sources(source_id);
+
+                    CREATE TRIGGER IF NOT EXISTS event_sources_ad
+                    AFTER DELETE ON event_sources BEGIN
+                        DELETE FROM article_sources
+                        WHERE source_id = old.source_id
+                          AND NOT EXISTS (
+                              SELECT 1 FROM event_sources WHERE source_id = old.source_id
+                          );
+                    END;
+
+                    CREATE TRIGGER IF NOT EXISTS article_sources_ad
+                    AFTER DELETE ON article_sources BEGIN
+                        DELETE FROM article_contents
+                        WHERE article_id = old.article_id
+                          AND NOT EXISTS (
+                              SELECT 1 FROM article_sources WHERE article_id = old.article_id
+                          );
+                    END;
+
+                    CREATE TABLE IF NOT EXISTS article_chunks (
+                        chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        article_id INTEGER NOT NULL REFERENCES article_contents(article_id) ON DELETE CASCADE,
+                        chunk_index INTEGER NOT NULL,
+                        title TEXT NOT NULL DEFAULT '',
+                        chunk_text TEXT NOT NULL,
+                        embedding_json TEXT NOT NULL DEFAULT '[]',
+                        created_at TEXT NOT NULL,
+                        UNIQUE (article_id, chunk_index)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_article_chunks_article
+                        ON article_chunks(article_id, chunk_index);
+
+                    CREATE VIRTUAL TABLE IF NOT EXISTS article_chunks_fts USING fts5(
+                        title,
+                        chunk_text,
+                        content='article_chunks',
+                        content_rowid='chunk_id'
+                    );
+
+                    CREATE TRIGGER IF NOT EXISTS article_chunks_ai
+                    AFTER INSERT ON article_chunks BEGIN
+                        INSERT INTO article_chunks_fts(rowid, title, chunk_text)
+                        VALUES (new.chunk_id, new.title, new.chunk_text);
+                    END;
+
+                    CREATE TRIGGER IF NOT EXISTS article_chunks_ad
+                    AFTER DELETE ON article_chunks BEGIN
+                        INSERT INTO article_chunks_fts(article_chunks_fts, rowid, title, chunk_text)
+                        VALUES ('delete', old.chunk_id, old.title, old.chunk_text);
+                    END;
+
+                    CREATE TRIGGER IF NOT EXISTS article_chunks_au
+                    AFTER UPDATE ON article_chunks BEGIN
+                        INSERT INTO article_chunks_fts(article_chunks_fts, rowid, title, chunk_text)
+                        VALUES ('delete', old.chunk_id, old.title, old.chunk_text);
+                        INSERT INTO article_chunks_fts(rowid, title, chunk_text)
+                        VALUES (new.chunk_id, new.title, new.chunk_text);
+                    END;
+
+                    CREATE TABLE IF NOT EXISTS article_duplicate_reviews (
+                        review_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        candidate_event_id INTEGER REFERENCES intel_events(event_id) ON DELETE SET NULL,
+                        existing_event_id INTEGER REFERENCES intel_events(event_id) ON DELETE SET NULL,
+                        candidate_content_hash TEXT NOT NULL,
+                        existing_content_hash TEXT NOT NULL,
+                        similarity REAL NOT NULL,
+                        proposed_review_status TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'PENDING',
+                        created_at TEXT NOT NULL,
+                        resolved_at TEXT,
+                        CHECK (
+                            candidate_event_id IS NULL OR existing_event_id IS NULL
+                            OR candidate_event_id != existing_event_id
+                        ),
+                        CHECK (status IN ('PENDING', 'SAME_ARTICLE', 'DISTINCT_ARTICLES')),
+                        UNIQUE (candidate_event_id, existing_event_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_duplicate_reviews_status
+                        ON article_duplicate_reviews(status, created_at);
+
                     CREATE TABLE IF NOT EXISTS aranca_context (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         source_type TEXT NOT NULL,
@@ -318,6 +434,556 @@ class IntelDatabase:
             logger.exception("Failed to append additional source for event_id=%d", event_id)
             return False
 
+    def get_event_id_by_canonical_url(self, canonical_url: str) -> Optional[int]:
+        try:
+            with self._connect(read_only=True) as conn:
+                row = conn.execute(
+                    "SELECT event_id FROM intel_events WHERE canonical_url = ?",
+                    (canonical_url,),
+                ).fetchone()
+                return int(row["event_id"]) if row else None
+        except Exception:
+            logger.exception("Failed fetching event id for canonical_url=%s", canonical_url)
+            raise
+
+    def get_recent_article_contents(self, limit: int = 1000) -> list[dict[str, Any]]:
+        try:
+            with self._connect(read_only=True) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT ac.article_id, ac.content_hash, ac.normalized_text,
+                           (
+                               SELECT MIN(es.event_id)
+                               FROM article_sources s
+                               JOIN event_sources es ON es.source_id = s.source_id
+                               JOIN intel_events e ON e.event_id = es.event_id
+                               WHERE s.article_id = ac.article_id AND e.review_status = 'APPROVED'
+                           ) AS event_id
+                    FROM article_contents ac
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM article_sources s
+                        JOIN event_sources es ON es.source_id = s.source_id
+                        JOIN intel_events e ON e.event_id = es.event_id
+                        WHERE s.article_id = ac.article_id
+                          AND e.review_status = 'APPROVED'
+                    )
+                    ORDER BY ac.article_id DESC
+                    LIMIT ?
+                    """,
+                    (max(1, min(limit, 5000)),),
+                ).fetchall()
+                return [dict(row) for row in rows]
+        except Exception:
+            logger.exception("Failed fetching recent article contents")
+            raise
+
+    def get_article_contents_for_reindex(self) -> list[dict[str, Any]]:
+        try:
+            with self._connect(read_only=True) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT ac.article_id, ac.normalized_text
+                    FROM article_contents ac
+                    ORDER BY ac.article_id
+                    """
+                ).fetchall()
+                return [dict(row) for row in rows]
+        except Exception:
+            logger.exception("Failed fetching article text for chunk reindexing")
+            raise
+
+    def replace_article_chunks(
+        self,
+        chunks_by_article: dict[int, list[tuple[str, list[float]]]],
+    ) -> int:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        try:
+            with self._connect(read_only=False) as conn:
+                valid_ids = {
+                    int(row["article_id"])
+                    for row in conn.execute("SELECT article_id FROM article_contents").fetchall()
+                }
+                unknown_ids = set(chunks_by_article) - valid_ids
+                if unknown_ids:
+                    raise ValueError(f"Unknown article IDs for chunk replacement: {sorted(unknown_ids)}")
+
+                conn.execute("DELETE FROM article_chunks")
+                inserted = 0
+                for article_id, chunks in chunks_by_article.items():
+                    for index, (chunk_text, embedding) in enumerate(chunks):
+                        conn.execute(
+                            """
+                            INSERT INTO article_chunks (
+                                article_id, chunk_index, title, chunk_text, embedding_json, created_at
+                            )
+                            SELECT ?, ?, COALESCE(MIN(title), ''), ?, ?, ?
+                            FROM article_sources
+                            WHERE article_id = ?
+                            """,
+                            (
+                                article_id,
+                                index,
+                                chunk_text,
+                                json.dumps(embedding),
+                                now_iso,
+                                article_id,
+                            ),
+                        )
+                        inserted += 1
+            logger.info(
+                "Replaced article chunk index: articles=%d chunks=%d",
+                len(chunks_by_article),
+                inserted,
+            )
+            return inserted
+        except Exception:
+            logger.exception("Failed replacing article chunks")
+            raise
+
+    def create_article_duplicate_review(
+        self,
+        candidate_event_id: int,
+        existing_event_id: int,
+        candidate_content_hash: str,
+        existing_content_hash: str,
+        similarity: float,
+        proposed_review_status: str,
+    ) -> Optional[int]:
+        if candidate_event_id == existing_event_id:
+            return None
+        if proposed_review_status not in {"APPROVED", "PENDING_REVIEW"}:
+            raise ValueError(f"Invalid proposed review status: {proposed_review_status}")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        try:
+            with self._connect(read_only=False) as conn:
+                hashes_exist = conn.execute(
+                    """
+                    SELECT COUNT(*) AS count
+                    FROM article_contents
+                    WHERE content_hash IN (?, ?)
+                    """,
+                    (candidate_content_hash, existing_content_hash),
+                ).fetchone()["count"]
+                if hashes_exist != (1 if candidate_content_hash == existing_content_hash else 2):
+                    raise ValueError("Both article contents must be stored before creating a duplicate review.")
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO article_duplicate_reviews (
+                        candidate_event_id, existing_event_id, candidate_content_hash,
+                        existing_content_hash, similarity, proposed_review_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        candidate_event_id,
+                        existing_event_id,
+                        candidate_content_hash,
+                        existing_content_hash,
+                        similarity,
+                        proposed_review_status,
+                        now_iso,
+                    ),
+                )
+                if cur.rowcount:
+                    review_id = int(cur.lastrowid)
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT review_id FROM article_duplicate_reviews
+                        WHERE candidate_event_id = ? AND existing_event_id = ? AND status = 'PENDING'
+                        """,
+                        (candidate_event_id, existing_event_id),
+                    ).fetchone()
+                    review_id = int(row["review_id"]) if row else None
+            return review_id
+        except Exception:
+            logger.exception(
+                "Failed creating duplicate review candidate_event_id=%d existing_event_id=%d",
+                candidate_event_id,
+                existing_event_id,
+            )
+            raise
+
+    def get_pending_article_duplicate_reviews(self) -> list[dict[str, Any]]:
+        try:
+            with self._connect(read_only=True) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT r.review_id, r.similarity, r.created_at,
+                           r.candidate_event_id, r.existing_event_id,
+                           candidate.company AS candidate_company,
+                           candidate.region AS candidate_region,
+                           candidate.published_date AS candidate_date,
+                           candidate.title AS candidate_title,
+                           candidate.executive_summary AS candidate_summary,
+                           candidate.source_url AS candidate_url,
+                           existing.company AS existing_company,
+                           existing.region AS existing_region,
+                           existing.published_date AS existing_date,
+                           existing.title AS existing_title,
+                           existing.executive_summary AS existing_summary,
+                           existing.source_url AS existing_url,
+                           (SELECT substr(normalized_text, 1, 700)
+                            FROM article_contents
+                            WHERE content_hash = r.candidate_content_hash) AS candidate_excerpt,
+                           (SELECT substr(normalized_text, 1, 700)
+                            FROM article_contents
+                            WHERE content_hash = r.existing_content_hash) AS existing_excerpt
+                    FROM article_duplicate_reviews r
+                    JOIN intel_events candidate ON candidate.event_id = r.candidate_event_id
+                    JOIN intel_events existing ON existing.event_id = r.existing_event_id
+                    WHERE r.status = 'PENDING'
+                    ORDER BY r.created_at DESC
+                    """
+                ).fetchall()
+                return [dict(row) for row in rows]
+        except Exception:
+            logger.exception("Failed fetching pending article duplicate reviews")
+            raise
+
+    def get_pending_article_duplicate_review_count(self) -> int:
+        try:
+            with self._connect(read_only=True) as conn:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS count
+                    FROM article_duplicate_reviews
+                    WHERE status = 'PENDING'
+                      AND candidate_event_id IS NOT NULL
+                      AND existing_event_id IS NOT NULL
+                    """
+                ).fetchone()
+                return int(row["count"])
+        except Exception:
+            logger.exception("Failed counting pending article duplicate reviews")
+            raise
+
+    def resolve_article_duplicate_review(self, review_id: int, decision: str) -> None:
+        if decision not in {"SAME_ARTICLE", "DISTINCT_ARTICLES"}:
+            raise ValueError(f"Invalid duplicate review decision: {decision}")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        try:
+            with self._connect(read_only=False) as conn:
+                review = conn.execute(
+                    "SELECT * FROM article_duplicate_reviews WHERE review_id = ? AND status = 'PENDING'",
+                    (review_id,),
+                ).fetchone()
+                if review is None or review["candidate_event_id"] is None or review["existing_event_id"] is None:
+                    raise ValueError(f"Pending article duplicate review {review_id} was not found.")
+
+                if decision == "SAME_ARTICLE":
+                    candidate_article = conn.execute(
+                        "SELECT article_id FROM article_contents WHERE content_hash = ?",
+                        (review["candidate_content_hash"],),
+                    ).fetchone()
+                    existing_article = conn.execute(
+                        "SELECT article_id FROM article_contents WHERE content_hash = ?",
+                        (review["existing_content_hash"],),
+                    ).fetchone()
+                    if not candidate_article or not existing_article:
+                        raise RuntimeError("Article content needed for duplicate merge is missing.")
+                    candidate_article_id = int(candidate_article["article_id"])
+                    existing_article_id = int(existing_article["article_id"])
+
+                    source_rows = conn.execute(
+                        """
+                        SELECT s.source_id, s.publisher_url
+                        FROM event_sources es
+                        JOIN article_sources s ON s.source_id = es.source_id
+                        WHERE es.event_id = ?
+                        """,
+                        (review["candidate_event_id"],),
+                    ).fetchall()
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO event_sources (event_id, source_id)
+                        SELECT ?, source_id FROM event_sources WHERE event_id = ?
+                        """,
+                        (review["existing_event_id"], review["candidate_event_id"]),
+                    )
+                    conn.execute(
+                        "UPDATE article_sources SET article_id = ? WHERE article_id = ?",
+                        (existing_article_id, candidate_article_id),
+                    )
+                    event = conn.execute(
+                        "SELECT additional_sources_json FROM intel_events WHERE event_id = ?",
+                        (review["existing_event_id"],),
+                    ).fetchone()
+                    if event:
+                        sources = json.loads(event["additional_sources_json"] or "[]")
+                        for source in source_rows:
+                            publisher_url = source["publisher_url"]
+                            if publisher_url and publisher_url not in sources:
+                                sources.append(publisher_url)
+                        conn.execute(
+                            "UPDATE intel_events SET additional_sources_json = ? WHERE event_id = ?",
+                            (json.dumps(sources), review["existing_event_id"]),
+                        )
+                    conn.execute(
+                        "DELETE FROM event_sources WHERE event_id = ?",
+                        (review["candidate_event_id"],),
+                    )
+                    conn.execute(
+                        "DELETE FROM intel_events WHERE event_id = ?",
+                        (review["candidate_event_id"],),
+                    )
+                    conn.execute(
+                        """
+                        DELETE FROM article_contents
+                        WHERE article_id = ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM article_sources WHERE article_id = ?
+                          )
+                        """,
+                        (candidate_article_id, candidate_article_id),
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE article_duplicate_reviews
+                    SET status = ?, resolved_at = ?
+                    WHERE review_id = ?
+                    """,
+                    (decision, now_iso, review_id),
+                )
+                if decision == "DISTINCT_ARTICLES":
+                    still_pending = conn.execute(
+                        """
+                        SELECT 1 FROM article_duplicate_reviews
+                        WHERE candidate_event_id = ? AND status = 'PENDING'
+                        LIMIT 1
+                        """,
+                        (review["candidate_event_id"],),
+                    ).fetchone()
+                    if not still_pending:
+                        conn.execute(
+                            "UPDATE intel_events SET review_status = ? WHERE event_id = ?",
+                            (review["proposed_review_status"], review["candidate_event_id"]),
+                        )
+            logger.info("Resolved article duplicate review_id=%d decision=%s", review_id, decision)
+        except Exception:
+            logger.exception("Failed resolving article duplicate review_id=%d", review_id)
+            raise
+
+    def get_pending_duplicate_event_ids(self) -> set[int]:
+        try:
+            with self._connect(read_only=True) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT candidate_event_id FROM article_duplicate_reviews
+                    WHERE status = 'PENDING' AND candidate_event_id IS NOT NULL
+                    """
+                ).fetchall()
+                return {int(row["candidate_event_id"]) for row in rows}
+        except Exception:
+            logger.exception("Failed fetching events pending duplicate review")
+            raise
+
+    def save_article_source(
+        self,
+        event_id: Optional[int],
+        canonical_url: str,
+        original_url: str,
+        publisher_url: str,
+        title: str,
+        published_date: str,
+        source_type: str,
+        extraction_status: str,
+        extraction_error: str = "",
+        content_hash: Optional[str] = None,
+        normalized_text: Optional[str] = None,
+        chunks: Optional[list[tuple[str, list[float]]]] = None,
+    ) -> tuple[int, Optional[int]]:
+        """Persists a source alias and, for new content, its chunks and event association."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        text = (normalized_text or "").strip()
+        try:
+            with self._connect(read_only=False) as conn:
+                article_id: Optional[int] = None
+                if content_hash and text:
+                    existing = conn.execute(
+                        "SELECT article_id FROM article_contents WHERE content_hash = ?",
+                        (content_hash,),
+                    ).fetchone()
+                    if existing:
+                        article_id = int(existing["article_id"])
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO article_contents (
+                                content_hash, normalized_text, text_length, created_at
+                            ) VALUES (?, ?, ?, ?)
+                            """,
+                            (content_hash, text, len(text), now_iso),
+                        )
+                        article_id = int(cur.lastrowid)
+                        for chunk_index, (chunk_text, embedding) in enumerate(chunks or []):
+                            conn.execute(
+                                """
+                                INSERT INTO article_chunks (
+                                    article_id, chunk_index, title, chunk_text,
+                                    embedding_json, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    article_id,
+                                    chunk_index,
+                                    title,
+                                    chunk_text,
+                                    json.dumps(embedding),
+                                    now_iso,
+                                ),
+                            )
+
+                previous_source = conn.execute(
+                    "SELECT article_id FROM article_sources WHERE canonical_url = ?",
+                    (canonical_url,),
+                ).fetchone()
+                conn.execute(
+                    """
+                    INSERT INTO article_sources (
+                        article_id, canonical_url, original_url, publisher_url, title,
+                        published_date, source_type, extraction_status, extraction_error,
+                        fetched_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(canonical_url) DO UPDATE SET
+                        article_id = COALESCE(excluded.article_id, article_sources.article_id),
+                        original_url = excluded.original_url,
+                        publisher_url = excluded.publisher_url,
+                        title = excluded.title,
+                        published_date = excluded.published_date,
+                        source_type = excluded.source_type,
+                        extraction_status = excluded.extraction_status,
+                        extraction_error = excluded.extraction_error,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    (
+                        article_id,
+                        canonical_url,
+                        original_url,
+                        publisher_url,
+                        title,
+                        published_date,
+                        source_type,
+                        extraction_status,
+                        extraction_error[:300],
+                        now_iso if text else None,
+                        now_iso,
+                    ),
+                )
+                source_row = conn.execute(
+                    "SELECT source_id, article_id FROM article_sources WHERE canonical_url = ?",
+                    (canonical_url,),
+                ).fetchone()
+                if source_row is None:
+                    raise RuntimeError("Article source upsert did not produce a source record.")
+                source_id = int(source_row["source_id"])
+                resolved_article_id = source_row["article_id"]
+                previous_article_id = previous_source["article_id"] if previous_source else None
+                if (
+                    previous_article_id is not None
+                    and previous_article_id != resolved_article_id
+                ):
+                    conn.execute(
+                        """
+                        DELETE FROM article_contents
+                        WHERE article_id = ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM article_sources WHERE article_id = ?
+                          )
+                        """,
+                        (previous_article_id, previous_article_id),
+                    )
+                if event_id is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO event_sources (event_id, source_id) VALUES (?, ?)",
+                        (event_id, source_id),
+                    )
+
+            return source_id, int(resolved_article_id) if resolved_article_id is not None else None
+        except Exception:
+            logger.exception(
+                "Failed saving article source for event_id=%s canonical_url=%s",
+                event_id,
+                canonical_url,
+            )
+            raise
+
+    def get_article_chunk_candidates(
+        self,
+        event_ids: list[int],
+        limit: int = 2000,
+    ) -> list[dict[str, Any]]:
+        if not event_ids:
+            return []
+        placeholders = ",".join("?" for _ in event_ids)
+        try:
+            with self._connect(read_only=True) as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT c.chunk_id, c.article_id, c.chunk_index, c.title, c.chunk_text,
+                           c.embedding_json, es.event_id, s.source_id, s.publisher_url,
+                           s.canonical_url, s.original_url, s.title AS source_title,
+                           s.published_date, s.extraction_status, e.company, e.region,
+                           e.review_status
+                    FROM article_chunks c
+                    JOIN article_contents ac ON ac.article_id = c.article_id
+                    JOIN article_sources s ON s.article_id = ac.article_id
+                    JOIN event_sources es ON es.source_id = s.source_id
+                    JOIN intel_events e ON e.event_id = es.event_id
+                    WHERE es.event_id IN ({placeholders})
+                      AND e.review_status = 'APPROVED'
+                    ORDER BY c.article_id DESC, c.chunk_index, s.source_id
+                    LIMIT ?
+                    """,
+                    [*event_ids, max(1, min(limit, 10000))],
+                ).fetchall()
+                return [dict(row) for row in rows]
+        except Exception:
+            logger.exception("Failed fetching article chunk candidates")
+            raise
+
+    def article_chunk_fts_search_ids(
+        self,
+        keywords: str,
+        event_ids: list[int],
+        limit: int = 50,
+    ) -> list[int]:
+        if not event_ids:
+            return []
+        raw_tokens = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in keywords).split()
+        tokens = [word for word in raw_tokens if len(word) > 1 and word.upper() not in _FTS5_RESERVED]
+        if not tokens:
+            return []
+        fts_query = " OR ".join(f'"{word}"' for word in tokens[:8])
+        placeholders = ",".join("?" for _ in event_ids)
+        try:
+            with self._connect(read_only=True) as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT c.chunk_id
+                    FROM article_chunks_fts f
+                    JOIN article_chunks c ON c.chunk_id = f.rowid
+                    JOIN article_sources s ON s.article_id = c.article_id
+                    JOIN event_sources es ON es.source_id = s.source_id
+                    JOIN intel_events e ON e.event_id = es.event_id
+                    WHERE article_chunks_fts MATCH ?
+                      AND es.event_id IN ({placeholders})
+                      AND e.review_status = 'APPROVED'
+                    GROUP BY c.chunk_id
+                    ORDER BY MIN(rank)
+                    LIMIT ?
+                    """,
+                    [fts_query, *event_ids, limit],
+                ).fetchall()
+                return [int(row["chunk_id"]) for row in rows]
+        except sqlite3.OperationalError as exc:
+            logger.warning("Article chunk FTS5 MATCH failed for query=%r: %s", fts_query, exc)
+            return []
+        except Exception:
+            logger.exception("Failed searching article chunk FTS")
+            raise
+
     def get_recent_candidate_embeddings(
         self, days_back: int = 90
     ) -> list[tuple[int, str, str, np.ndarray]]:
@@ -466,6 +1132,17 @@ class IntelDatabase:
             with self._connect(read_only=False) as conn:
                 cur = conn.execute("DELETE FROM intel_events WHERE published_date < ?", (cutoff,))
                 deleted = cur.rowcount
+                conn.execute(
+                    """
+                    DELETE FROM article_sources
+                    WHERE published_date < ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM event_sources
+                          WHERE event_sources.source_id = article_sources.source_id
+                      )
+                    """,
+                    (cutoff,),
+                )
             logger.warning(
                 "Purged %d intel_events older than %d days (cutoff=%s)",
                 deleted,

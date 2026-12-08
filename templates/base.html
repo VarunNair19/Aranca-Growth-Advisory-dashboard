@@ -446,6 +446,8 @@
             Regions: US · KSA · UAE · India · Japan &nbsp;|&nbsp;
             Approved: <strong>{{ approved_count }}</strong> &nbsp;|&nbsp;
             Pending Review: <strong>{{ pending_count }}</strong>
+            <br>
+            Possible Duplicates: <strong>{{ duplicate_review_count }}</strong>
           </p>
         </div>
       </div>
@@ -476,7 +478,7 @@
     <nav class="tab-nav" aria-label="Primary sections">
       <a href="/" class="nav-tab{% if active_tab == 'radar' %} nav-tab-active{% endif %}">1. Signal Radar &amp; Filter</a>
       <a href="/approvals" class="nav-tab{% if active_tab == 'approvals' %} nav-tab-active{% endif %}">
-        2. Review &amp; Approvals{% if pending_count > 0 %}<span class="badge">{{ pending_count }}</span>{% endif %}
+        2. Review &amp; Approvals{% if pending_count + duplicate_review_count > 0 %}<span class="badge">{{ pending_count + duplicate_review_count }}</span>{% endif %}
       </a>
       <a href="/briefing" class="nav-tab{% if active_tab == 'briefing' %} nav-tab-active{% endif %}">3. Briefing &amp; Q&amp;A</a>
       <a href="/manage" class="nav-tab{% if active_tab == 'manage' %} nav-tab-active{% endif %}">4. Upload &amp; Watchlist</a>

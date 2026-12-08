@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import re
+from threading import Lock
 import time
 from typing import Any, Optional
 from urllib.parse import quote_plus, urlparse
@@ -14,7 +16,13 @@ from trafilatura import extract
 
 from src.config import get_logger, settings
 from src.schemas import RawArticle, RegionType
-from src.security import fetch_safe_public_url, is_allowed_by_robots, is_safe_public_url
+from src.security import (
+    canonicalize_url,
+    fetch_safe_public_url,
+    is_allowed_by_robots,
+    is_safe_public_url,
+    resolve_safe_public_url,
+)
 
 logger = get_logger(__name__)
 
@@ -33,6 +41,14 @@ _DDGS_REGION: dict[str, str] = {
     "India": "in-en",
     "Japan": "jp-en",
 }
+_HOST_LOCKS: dict[str, Lock] = {}
+_HOST_LOCKS_GUARD = Lock()
+
+
+def _host_lock(url: str) -> Lock:
+    host = (urlparse(url).hostname or "").lower()
+    with _HOST_LOCKS_GUARD:
+        return _HOST_LOCKS.setdefault(host, Lock())
 
 
 def _strip_html(raw_html: str) -> str:
@@ -42,10 +58,10 @@ def _strip_html(raw_html: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _parse_iso_date(raw_date: Optional[str], fallback_today: bool = True) -> str:
+def _parse_iso_date(raw_date: Optional[str]) -> str:
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if not raw_date:
-        return today_str if fallback_today else ""
+        return ""
     try:
         dt = date_parser.parse(str(raw_date).strip())
         if dt.tzinfo is None:
@@ -54,10 +70,10 @@ def _parse_iso_date(raw_date: Optional[str], fallback_today: bool = True) -> str
             dt = dt.astimezone(timezone.utc)
         parsed_str = dt.strftime("%Y-%m-%d")
         if parsed_str > today_str:
-            return today_str
+            return ""
         return parsed_str
     except Exception:
-        return today_str if fallback_today else ""
+        return ""
 
 
 def _build_google_rss_url(query: str, region: str) -> str:
@@ -96,11 +112,11 @@ def fetch_google_news_rss(
                 or getattr(entry, "updated", None)
                 or None
             )
-            pub_date = _parse_iso_date(raw_published, fallback_today=True)
+            pub_date = _parse_iso_date(raw_published)
 
             if not link or not title:
                 continue
-            if pub_date < cutoff_date:
+            if pub_date and pub_date < cutoff_date:
                 continue
 
             articles.append(
@@ -162,11 +178,11 @@ def fetch_ddgs_news(
             link = (item.get("url") or item.get("href") or "").strip()
             title = _strip_html(item.get("title") or "")
             body = _strip_html(item.get("body") or item.get("excerpt") or "")
-            pub_date = _parse_iso_date(item.get("date"), fallback_today=True)
+            pub_date = _parse_iso_date(item.get("date"))
 
             if not link or not title:
                 continue
-            if pub_date < cutoff_date:
+            if pub_date and pub_date < cutoff_date:
                 continue
 
             articles.append(
@@ -198,26 +214,41 @@ def fetch_ddgs_news(
 
 def fetch_safe_webpage_text(url: str, max_chars: int = 4000) -> str:
     """Safely fetches and extracts main text from a public URL after SSRF & robots checks."""
+    text, _, _ = _fetch_public_article_text(url, max_chars=max_chars)
+    return text
+
+
+def _fetch_public_article_text(url: str, max_chars: int) -> tuple[str, str, str]:
     if not is_safe_public_url(url):
-        logger.warning("Blocked unsafe or non-public URL in collector: %s", url)
-        return ""
-    if not is_allowed_by_robots(url):
-        logger.info("Skipped URL disallowed by robots.txt: %s", url)
-        return ""
+        return "", "", "BLOCKED_UNSAFE_URL"
 
     try:
-        if settings.scrape_delay_sec > 0:
-            time.sleep(settings.scrape_delay_sec)
-        downloaded, final_url = fetch_safe_public_url(url)
+        resolved_url = resolve_safe_public_url(url)
+        if not resolved_url:
+            return "", "", "RESOLUTION_FAILED"
+        if not is_allowed_by_robots(resolved_url):
+            return "", resolved_url, "ROBOTS_DENIED"
+
+        with _host_lock(resolved_url):
+            if settings.scrape_delay_sec > 0:
+                time.sleep(settings.scrape_delay_sec)
+            downloaded, final_url = fetch_safe_public_url(
+                resolved_url,
+                validate_url=is_allowed_by_robots,
+            )
         if not downloaded:
-            return ""
+            return "", final_url or resolved_url, "FETCH_FAILED"
         if final_url and not is_safe_public_url(final_url):
-            return ""
+            return "", final_url, "BLOCKED_UNSAFE_REDIRECT"
+
         text = extract(downloaded, include_comments=False, include_tables=True) or ""
-        return re.sub(r"\s+", " ", text).strip()[:max_chars]
+        cleaned = re.sub(r"\s+", " ", text).strip()[:max_chars]
+        if not cleaned:
+            return "", final_url or resolved_url, "NO_TEXT_EXTRACTED"
+        return cleaned, final_url or resolved_url, "FULL_TEXT"
     except Exception:
         logger.exception("Webpage extraction failed for url=%s", url)
-        return ""
+        return "", "", "EXTRACTION_FAILED"
 
 
 def fetch_aranca_growth_page(url: str = "https://www.aranca.com/growth-advisory.php") -> Optional[str]:
@@ -257,58 +288,157 @@ def extract_uploaded_document_text(file_name: str, file_bytes: bytes, max_chars:
     return cleaned[:max_chars]
 
 
-def _is_google_news_wrapper(url: str) -> bool:
-    host = (urlparse(url).netloc or "").lower()
-    return "news.google.com" in host
-
-
 def collect_competitor_articles(
     competitors: list[dict[str, Any]],
     since_date: Optional[str] = None,
     lookback_days: int = settings.baseline_lookback_days,
     max_articles: int = settings.max_articles_per_run,
 ) -> list[RawArticle]:
-    """Collects candidate articles across active competitors using RSS + DDGS and enriches direct URLs."""
+    """Collects candidate articles across active competitors using RSS and DDGS."""
     collected: list[RawArticle] = []
     seen_links: set[str] = set()
 
-    for comp in competitors:
+    feed_jobs = []
+    with ThreadPoolExecutor(max_workers=max(1, settings.feed_fetch_workers)) as executor:
+        for competitor_index, comp in enumerate(competitors):
+            feed_jobs.append(
+                (
+                    competitor_index,
+                    "rss",
+                    comp,
+                    executor.submit(
+                        fetch_google_news_rss,
+                        competitor=comp,
+                        since_date=since_date,
+                        lookback_days=lookback_days,
+                        max_items=6,
+                    ),
+                )
+            )
+            feed_jobs.append(
+                (
+                    competitor_index,
+                    "search",
+                    comp,
+                    executor.submit(
+                        fetch_ddgs_news,
+                        competitor=comp,
+                        since_date=since_date,
+                        lookback_days=lookback_days,
+                        max_items=4,
+                    ),
+                )
+            )
+
+        feed_results: dict[tuple[int, str], list[RawArticle]] = {}
+        for competitor_index, source_kind, _, future in feed_jobs:
+            try:
+                feed_results[(competitor_index, source_kind)] = future.result()
+            except Exception:
+                logger.exception("Unexpected %s feed failure competitor_index=%d", source_kind, competitor_index)
+                feed_results[(competitor_index, source_kind)] = []
+
+    for competitor_index, comp in enumerate(competitors):
         if len(collected) >= max_articles:
             logger.warning("Reached max_articles_per_run cap (%d); stopping collection.", max_articles)
             break
-
-        rss_items = fetch_google_news_rss(
-            competitor=comp,
-            since_date=since_date,
-            lookback_days=lookback_days,
-            max_items=6,
-        )
-        ddgs_items = fetch_ddgs_news(
-            competitor=comp,
-            since_date=since_date,
-            lookback_days=lookback_days,
-            max_items=4,
-        )
-
+        rss_items = feed_results.get((competitor_index, "rss"), [])
+        ddgs_items = feed_results.get((competitor_index, "search"), [])
         comp_items: list[RawArticle] = []
         for item in rss_items + ddgs_items:
-            if item.source_url in seen_links:
+            canonical_url = canonicalize_url(item.source_url)
+            if not canonical_url or canonical_url in seen_links:
                 continue
-            seen_links.add(item.source_url)
+            seen_links.add(canonical_url)
             comp_items.append(item)
             if len(collected) + len(comp_items) >= max_articles:
                 break
-
-        enriched_count = 0
-        for idx, item in enumerate(comp_items):
-            if enriched_count >= 2 or _is_google_news_wrapper(item.source_url):
-                continue
-            full_text = fetch_safe_webpage_text(item.source_url, max_chars=2500)
-            if full_text and len(full_text) > len(item.snippet) + 80:
-                comp_items[idx] = item.model_copy(update={"snippet": full_text})
-                enriched_count += 1
 
         collected.extend(comp_items)
 
     logger.info("Total raw candidate articles collected this run: %d", len(collected))
     return collected
+
+
+def enrich_relevant_articles(
+    gated_articles: list[tuple[RawArticle, int, bool]],
+    max_fetches: int = settings.max_article_fetches_per_run,
+    per_competitor_cap: int = settings.max_article_fetches_per_competitor,
+) -> tuple[list[tuple[RawArticle, int, bool]], dict[str, int]]:
+    """Fetches full text only for relevant articles under bounded per-run/per-company limits."""
+    selected: list[tuple[RawArticle, int, bool]] = []
+    counts_by_company: dict[str, int] = {}
+    skipped_by_cap = 0
+    fetch_slots_used = 0
+
+    for candidate in gated_articles:
+        article = candidate[0]
+        company_key = article.company.casefold()
+        if fetch_slots_used >= max_fetches or counts_by_company.get(company_key, 0) >= per_competitor_cap:
+            skipped_by_cap += 1
+            selected.append(
+                (
+                    article.model_copy(
+                        update={
+                            "original_url": article.original_url or article.source_url,
+                            "extraction_status": "CAP_REACHED",
+                        }
+                    ),
+                    candidate[1],
+                    candidate[2],
+                )
+            )
+            continue
+        fetch_slots_used += 1
+        counts_by_company[company_key] = counts_by_company.get(company_key, 0) + 1
+        selected.append(candidate)
+
+    fetchable = [
+        (idx, item)
+        for idx, (item, _, _) in enumerate(selected)
+        if item.extraction_status == "PENDING"
+    ]
+
+    def fetch_one(item: RawArticle) -> RawArticle:
+        text, publisher_url, status = _fetch_public_article_text(
+            item.source_url,
+            max_chars=settings.max_article_text_chars,
+        )
+        return item.model_copy(
+            update={
+                "original_url": item.source_url,
+                "publisher_url": publisher_url or item.source_url,
+                "full_text": text or None,
+                "snippet": text if text else item.snippet,
+                "extraction_status": status,
+            }
+        )
+
+    fetched_count = 0
+    with ThreadPoolExecutor(max_workers=max(1, settings.article_fetch_workers)) as executor:
+        futures = {idx: executor.submit(fetch_one, item) for idx, item in fetchable}
+        for idx, future in futures.items():
+            item, score, gate_succeeded = selected[idx]
+            try:
+                selected[idx] = (future.result(), score, gate_succeeded)
+                if selected[idx][0].full_text:
+                    fetched_count += 1
+            except Exception:
+                logger.exception("Unexpected concurrent article fetch failure url=%s", item.source_url)
+                selected[idx] = (
+                    item.model_copy(update={"extraction_status": "FETCH_FAILED"}),
+                    score,
+                    gate_succeeded,
+                )
+
+    logger.info(
+        "Article enrichment complete: candidates=%d fetched=%d cap_fallback=%d",
+        len(selected),
+        fetched_count,
+        skipped_by_cap,
+    )
+    return selected, {
+        "fetch_attempted": len(fetchable),
+        "fetch_succeeded": fetched_count,
+        "cap_fallback": skipped_by_cap,
+    }

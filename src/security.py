@@ -1,6 +1,7 @@
 import ipaddress
 import re
 import socket
+from typing import Callable, Optional
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 from urllib.request import build_opener, HTTPRedirectHandler, Request
@@ -70,12 +71,15 @@ def fetch_safe_public_url(
     raw_url: str,
     max_bytes: int = 2_000_000,
     timeout_seconds: float = 10.0,
+    validate_url: Optional[Callable[[str], bool]] = None,
 ) -> tuple[str | None, str | None]:
     """Fetches an HTTP(S) resource while validating the URL and every redirect hop."""
     current_url = raw_url.strip()
 
     for _ in range(6):
         if not is_safe_public_url(current_url):
+            return None, None
+        if validate_url is not None and not validate_url(current_url):
             return None, None
 
         request = Request(
@@ -116,6 +120,71 @@ def fetch_safe_public_url(
             response.close()
 
     return None, None
+
+
+def resolve_safe_public_url(raw_url: str, timeout_seconds: float = 5.0) -> str | None:
+    """Resolves redirects without downloading page content, validating each hop."""
+    current_url = raw_url.strip()
+
+    for _ in range(6):
+        if not is_safe_public_url(current_url):
+            return None
+
+        request = Request(
+            current_url,
+            headers={"User-Agent": USER_AGENT, "Range": "bytes=0-0"},
+            method="HEAD",
+        )
+        try:
+            response = build_opener(_NoRedirectHandler()).open(
+                request,
+                timeout=timeout_seconds,
+            )
+        except HTTPError as exc:
+            if exc.code in {301, 302, 303, 307, 308}:
+                location = exc.headers.get("Location")
+                if not location:
+                    return None
+                current_url = urljoin(current_url, location)
+                continue
+            if exc.code not in {405, 501}:
+                return None
+            request = Request(
+                current_url,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Range": "bytes=0-0",
+                    "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                },
+                method="GET",
+            )
+            try:
+                response = build_opener(_NoRedirectHandler()).open(
+                    request,
+                    timeout=timeout_seconds,
+                )
+            except HTTPError as get_exc:
+                if get_exc.code in {301, 302, 303, 307, 308}:
+                    location = get_exc.headers.get("Location")
+                    if not location:
+                        return None
+                    current_url = urljoin(current_url, location)
+                    continue
+                return None
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+        try:
+            status = getattr(response, "status", response.getcode())
+            if status < 200 or status >= 400:
+                return None
+            return current_url
+        finally:
+            response.close()
+
+    return None
 
 
 def is_allowed_by_robots(url: str) -> bool:

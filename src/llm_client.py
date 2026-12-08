@@ -14,7 +14,7 @@ SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 
 class LLMClient:
-    """Unified LLM wrapper for Gemini (primary & fast gate) with optional Groq fallback."""
+    """Unified LLM wrapper with configurable Groq/Gemini provider order."""
 
     def __init__(self):
         self.gemini_client: Optional[genai.Client] = None
@@ -29,11 +29,27 @@ class LLMClient:
                 from groq import Groq
 
                 self.groq_client = Groq(api_key=settings.groq_api_key)
-                logger.info("Groq fallback client initialized with model=%s", settings.fallback_llm_model)
+                logger.info(
+                    "Groq client initialized with model=%s primary_provider=%s",
+                    settings.fallback_llm_model,
+                    settings.primary_llm_provider,
+                )
             except Exception:
-                logger.exception("Failed initializing Groq fallback client")
+                logger.exception("Failed initializing Groq client")
 
         self.calls_made: int = 0
+
+    def _provider_order(self) -> list[str]:
+        configured = {
+            "groq": self.groq_client is not None,
+            "gemini": self.gemini_client is not None,
+        }
+        preferred = settings.primary_llm_provider
+        secondary = "gemini" if preferred == "groq" else "groq"
+        return [provider for provider in (preferred, secondary) if configured[provider]]
+
+    def _gemini_model(self, use_fast_model: bool) -> str:
+        return settings.fast_gate_model if use_fast_model else settings.primary_llm_model
 
     def reset_call_counter(self) -> None:
         self.calls_made = 0
@@ -86,7 +102,7 @@ class LLMClient:
         temperature: float = 0.1,
     ) -> SchemaT:
         if not self.groq_client:
-            raise RuntimeError("Groq fallback client is not configured.")
+            raise RuntimeError("Groq client is not configured.")
 
         schema_json = json.dumps(response_schema.model_json_schema())
         sys_prompt = (
@@ -119,75 +135,77 @@ class LLMClient:
         temperature: float = 0.1,
         max_calls: Optional[int] = None,
     ) -> Optional[SchemaT]:
-        """Generates a schema-validated object with retries and optional Groq fallback."""
+        """Generates a schema-validated object using the configured provider order."""
         if not self._can_make_call(max_calls=max_calls):
             return None
 
-        primary_model = settings.fast_gate_model if use_fast_model else settings.primary_llm_model
         last_error: Optional[Exception] = None
 
-        for attempt in range(1, settings.max_validation_retries + 2):
-            self._pace_call()
-            self.calls_made += 1
-            try:
-                result = self._call_gemini_structured(
-                    prompt=prompt,
-                    response_schema=response_schema,
-                    model_name=primary_model,
-                    system_instruction=system_instruction,
-                    temperature=temperature,
-                )
-                logger.debug(
-                    "Structured output succeeded model=%s schema=%s attempt=%d call_count=%d",
-                    primary_model,
-                    response_schema.__name__,
-                    attempt,
-                    self.calls_made,
-                )
-                return result
-            except (ValidationError, json.JSONDecodeError, ValueError) as exc:
-                last_error = exc
-                logger.warning(
-                    "Schema/JSON validation failed model=%s schema=%s attempt=%d: %s",
-                    primary_model,
-                    response_schema.__name__,
-                    attempt,
-                    exc,
-                )
-            except Exception as exc:
-                last_error = exc
-                logger.warning(
-                    "Gemini call failed model=%s schema=%s attempt=%d: %s",
-                    primary_model,
-                    response_schema.__name__,
-                    attempt,
-                    exc,
-                )
-
-        if self.groq_client:
-            try:
+        for provider in self._provider_order():
+            attempts = settings.max_validation_retries + 1 if provider == "gemini" else 1
+            for attempt in range(1, attempts + 1):
+                if not self._can_make_call(max_calls=max_calls):
+                    return None
                 self._pace_call()
                 self.calls_made += 1
-                result = self._call_groq_structured(
-                    prompt=prompt,
-                    response_schema=response_schema,
-                    system_instruction=system_instruction,
-                    temperature=temperature,
+                model_name = (
+                    self._gemini_model(use_fast_model)
+                    if provider == "gemini"
+                    else settings.fallback_llm_model
                 )
                 logger.info(
-                    "Fallback Groq succeeded model=%s schema=%s call_count=%d",
-                    settings.fallback_llm_model,
+                    "LLM request starting provider=%s model=%s schema=%s attempt=%d call_count=%d",
+                    provider,
+                    model_name,
                     response_schema.__name__,
+                    attempt,
                     self.calls_made,
                 )
-                return result
-            except Exception as exc:
-                last_error = exc
-                logger.exception(
-                    "Groq fallback failed for schema=%s: %s",
-                    response_schema.__name__,
-                    exc,
-                )
+                try:
+                    if provider == "gemini":
+                        result = self._call_gemini_structured(
+                            prompt=prompt,
+                            response_schema=response_schema,
+                            model_name=model_name,
+                            system_instruction=system_instruction,
+                            temperature=temperature,
+                        )
+                    else:
+                        result = self._call_groq_structured(
+                            prompt=prompt,
+                            response_schema=response_schema,
+                            system_instruction=system_instruction,
+                            temperature=temperature,
+                        )
+                    logger.info(
+                        "Structured output succeeded provider=%s model=%s schema=%s attempt=%d call_count=%d",
+                        provider,
+                        model_name,
+                        response_schema.__name__,
+                        attempt,
+                        self.calls_made,
+                    )
+                    return result
+                except (ValidationError, json.JSONDecodeError, ValueError) as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Schema/JSON validation failed provider=%s model=%s schema=%s attempt=%d: %s",
+                        provider,
+                        model_name,
+                        response_schema.__name__,
+                        attempt,
+                        exc,
+                    )
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning(
+                        "LLM call failed provider=%s model=%s schema=%s attempt=%d: %s",
+                        provider,
+                        model_name,
+                        response_schema.__name__,
+                        attempt,
+                        exc,
+                    )
 
         logger.error(
             "All structured generation attempts failed for schema=%s: %s",
@@ -204,65 +222,73 @@ class LLMClient:
         temperature: float = 0.2,
         max_calls: Optional[int] = None,
     ) -> Optional[str]:
-        """Generates grounded text with Gemini retries and automatic Groq fallback."""
+        """Generates grounded text using the configured provider order."""
         if not self._can_make_call(max_calls=max_calls):
             return None
 
-        primary_model = settings.fast_gate_model if use_fast_model else settings.primary_llm_model
         last_error: Optional[Exception] = None
 
-        if self.gemini_client:
-            for attempt in range(1, settings.max_validation_retries + 2):
+        for provider in self._provider_order():
+            attempts = settings.max_validation_retries + 1 if provider == "gemini" else 1
+            for attempt in range(1, attempts + 1):
+                if not self._can_make_call(max_calls=max_calls):
+                    return None
                 self._pace_call()
                 self.calls_made += 1
+                model_name = (
+                    self._gemini_model(use_fast_model)
+                    if provider == "gemini"
+                    else settings.fallback_llm_model
+                )
+                logger.info(
+                    "LLM request starting provider=%s model=%s purpose=text attempt=%d call_count=%d",
+                    provider,
+                    model_name,
+                    attempt,
+                    self.calls_made,
+                )
                 try:
-                    config = genai_types.GenerateContentConfig(
-                        temperature=temperature,
-                        system_instruction=system_instruction,
-                    )
-                    response = self.gemini_client.models.generate_content(
-                        model=primary_model,
-                        contents=prompt,
-                        config=config,
-                    )
-                    raw_text = (response.text or "").strip()
+                    if provider == "gemini":
+                        config = genai_types.GenerateContentConfig(
+                            temperature=temperature,
+                            system_instruction=system_instruction,
+                        )
+                        response = self.gemini_client.models.generate_content(
+                            model=model_name,
+                            contents=prompt,
+                            config=config,
+                        )
+                        raw_text = (response.text or "").strip()
+                    else:
+                        messages = []
+                        if system_instruction:
+                            messages.append({"role": "system", "content": system_instruction})
+                        messages.append({"role": "user", "content": prompt})
+                        completion = self.groq_client.chat.completions.create(
+                            model=model_name,
+                            temperature=temperature,
+                            messages=messages,
+                        )
+                        raw_text = (completion.choices[0].message.content or "").strip()
                     if not raw_text:
-                        raise ValueError(f"Empty text response from Gemini model={primary_model}")
+                        raise ValueError(f"Empty text response from {provider} model={model_name}")
+                    logger.info(
+                        "Text generation succeeded provider=%s model=%s attempt=%d call_count=%d",
+                        provider,
+                        model_name,
+                        attempt,
+                        self.calls_made,
+                    )
                     return raw_text
                 except Exception as exc:
                     last_error = exc
                     logger.warning(
-                        "Gemini text call failed model=%s attempt=%d: %s",
-                        primary_model,
+                        "LLM text call failed provider=%s model=%s attempt=%d: %s",
+                        provider,
+                        model_name,
                         attempt,
                         exc,
                     )
-
-        if self.groq_client:
-            try:
-                self._pace_call()
-                self.calls_made += 1
-                messages = []
-                if system_instruction:
-                    messages.append({"role": "system", "content": system_instruction})
-                messages.append({"role": "user", "content": prompt})
-                completion = self.groq_client.chat.completions.create(
-                    model=settings.fallback_llm_model,
-                    temperature=temperature,
-                    messages=messages,
-                )
-                raw_text = (completion.choices[0].message.content or "").strip()
-                if not raw_text:
-                    raise ValueError(f"Empty text response from Groq model={settings.fallback_llm_model}")
-                logger.info(
-                    "Fallback Groq text succeeded model=%s call_count=%d",
-                    settings.fallback_llm_model,
-                    self.calls_made,
-                )
-                return raw_text
-            except Exception as exc:
-                last_error = exc
-                logger.exception("Groq text fallback failed: %s", exc)
 
         logger.error("All text generation attempts failed: %s", last_error)
         return None

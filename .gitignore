@@ -7,3 +7,4 @@ venv/
 data/intel.db*
 cache/
 logs/
+*.mp4

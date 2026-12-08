@@ -4,6 +4,7 @@ from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import os
 import warnings
+from typing import Literal
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 warnings.filterwarnings(
@@ -24,13 +25,14 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # Free LLM API Keys (Google AI Studio + optional Groq fallback)
+    # LLM providers
     gemini_api_key: str = ""
     groq_api_key: str = ""
+    primary_llm_provider: Literal["groq", "gemini"] = "groq"
 
-    # Models
-    primary_llm_model: str = "gemini-3.8-flash"
-    fast_gate_model: str = "gemini-3.5-flash-lite"
+    # Gemini models; Groq uses fallback_llm_model for both primary and fallback calls.
+    primary_llm_model: str = "gemini-3.1-flash-lite"
+    fast_gate_model: str = "gemini-3.1-flash-lite"
     fallback_llm_model: str = "openai/gpt-oss-120b"
     embedding_model: str = "all-MiniLM-L6-v2"
 
@@ -45,6 +47,17 @@ class Settings(BaseSettings):
 
     # Circuit Breakers & Rate-Limit Safeguards
     max_articles_per_run: int = 60
+    article_analysis_batch_size: int = 5
+    feed_fetch_workers: int = 4
+    max_article_fetches_per_run: int = 30
+    max_article_fetches_per_competitor: int = 2
+    article_fetch_workers: int = 4
+    max_article_text_chars: int = 10000
+    article_chunk_tokens: int = 220
+    article_chunk_overlap_tokens: int = 35
+    max_article_chunks: int = 12
+    article_duplicate_auto_merge_threshold: float = 0.95
+    article_duplicate_review_threshold: float = 0.75
     max_llm_calls_per_run: int = 35
     llm_call_delay_sec: float = 2.0
     scrape_delay_sec: float = 1.5

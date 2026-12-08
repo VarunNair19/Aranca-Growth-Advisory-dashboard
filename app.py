@@ -89,8 +89,15 @@ def _is_valid_iso_date(date_str: str) -> bool:
 @app.context_processor
 def inject_globals():
     all_events = db.query_events(days_back=3650, include_pending=True, limit=500)
-    pending_count = sum(1 for e in all_events if e.get("review_status") == "PENDING_REVIEW")
+    pending_duplicate_event_ids = db.get_pending_duplicate_event_ids()
+    pending_count = sum(
+        1
+        for event in all_events
+        if event.get("review_status") == "PENDING_REVIEW"
+        and int(event["event_id"]) not in pending_duplicate_event_ids
+    )
     approved_count = sum(1 for e in all_events if e.get("review_status") == "APPROVED")
+    duplicate_review_count = db.get_pending_article_duplicate_review_count()
     gemini_ready = bool(os.getenv("GEMINI_API_KEY") or settings.gemini_api_key)
     last_run_date = db.get_last_run_date()
     return {
@@ -99,6 +106,7 @@ def inject_globals():
         "segments": ARANCA_SEGMENTS,
         "pending_count": pending_count,
         "approved_count": approved_count,
+        "duplicate_review_count": duplicate_review_count,
         "gemini_ready": gemini_ready,
         "last_run_date": last_run_date,
         "is_safe_http_url": _is_safe_http_url,
@@ -239,7 +247,13 @@ def trigger_seed():
 @app.get("/approvals")
 def approvals():
     status_filter = request.args.get("status", "PENDING_REVIEW")
+    review_view = request.args.get("view", "events")
+    pending_duplicate_event_ids = db.get_pending_duplicate_event_ids()
     all_events = db.query_events(days_back=3650, include_pending=True, limit=300)
+    all_events = [
+        event for event in all_events
+        if int(event["event_id"]) not in pending_duplicate_event_ids
+    ]
     if status_filter in {"APPROVED", "PENDING_REVIEW"}:
         filtered = [e for e in all_events if e.get("review_status") == status_filter]
     else:
@@ -250,6 +264,8 @@ def approvals():
         active_tab="approvals",
         events=filtered,
         status_filter=status_filter,
+        review_view=review_view,
+        duplicate_reviews=db.get_pending_article_duplicate_reviews(),
     )
 
 
@@ -262,12 +278,32 @@ def update_approval(event_id: int):
     return redirect("/approvals")
 
 
+@app.post("/approvals/duplicates/<int:review_id>")
+def resolve_article_duplicate(review_id: int):
+    decision = request.form.get("decision", "")
+    decision_labels = {
+        "SAME_ARTICLE": "same article; publisher copies merged",
+        "DISTINCT_ARTICLES": "distinct articles; both retained",
+    }
+    if decision not in decision_labels:
+        flash("Invalid duplicate-review decision.", "warning")
+        return redirect("/approvals?view=duplicates")
+    try:
+        db.resolve_article_duplicate_review(review_id, decision)
+    except ValueError as exc:
+        flash(str(exc), "warning")
+        return redirect("/approvals?view=duplicates")
+    flash(f"Duplicate review resolved: {decision_labels[decision]}.", "success")
+    return redirect("/approvals?view=duplicates")
+
+
 @app.route("/briefing", methods=["GET", "POST"])
 def briefing():
     question = "Key competitor moves in KSA, UAE, and India"
     region_scope = "All"
     qa_answer = None
     cited_events = []
+    cited_evidence = []
     daily_brief = None
 
     if request.method == "POST":
@@ -276,7 +312,11 @@ def briefing():
         region_scope = request.form.get("region", "All")
 
         if action == "qa" and question:
-            qa_answer, cited_events = run_hybrid_qa(question=question, db=db, days_back=90)
+            qa_answer, cited_events, cited_evidence = run_hybrid_qa(
+                question=question,
+                db=db,
+                days_back=90,
+            )
         elif action == "brief":
             events_for_brief = db.query_events(
                 regions=None if region_scope == "All" else [region_scope],
@@ -295,6 +335,7 @@ def briefing():
         region_scope=region_scope,
         qa_answer=qa_answer,
         cited_events=cited_events,
+        cited_evidence=cited_evidence,
         daily_brief=daily_brief,
     )
 

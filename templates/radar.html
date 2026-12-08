@@ -134,7 +134,7 @@
         <span class="pill">{{ ev.tracking_pillar }}</span>
         <h3 class="radar-card-title">{{ ev.title }}</h3>
         <p class="muted" style="margin: 0;">
-          Segment: <strong>{{ ev.aranca_segment }}</strong> · Published: {{ ev.published_date }}
+          Segment: <strong>{{ ev.aranca_segment }}</strong> · Reported date: {{ ev.published_date or 'unavailable' }}
         </p>
       </div>
       <div style="text-align: right;">

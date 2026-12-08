@@ -40,6 +40,12 @@ class RawArticle(BaseModel):
     source_url: str
     published_date: str  # Strict ISO YYYY-MM-DD
     source_type: Literal["rss", "search", "website_diff"]
+    original_url: Optional[str] = None
+    publisher_url: Optional[str] = None
+    full_text: Optional[str] = None
+    extraction_status: str = "PENDING"
+    extraction_error: str = ""
+    matched_event_id: Optional[int] = None
 
 
 class GateItemScore(BaseModel):
@@ -71,6 +77,14 @@ class LLMAnalysisOutput(BaseModel):
         description="Actionable 'So What?' insight for Aranca Practice Leaders, referencing historical context if relevant."
     )
     confidence: float = Field(ge=0.0, le=1.0)
+
+
+class BatchAnalysisItem(LLMAnalysisOutput):
+    index: int = Field(description="Index of the article in the current analysis batch.")
+
+
+class BatchAnalysisOutput(BaseModel):
+    analyses: list[BatchAnalysisItem]
 
 
 class IntelEvent(BaseModel):

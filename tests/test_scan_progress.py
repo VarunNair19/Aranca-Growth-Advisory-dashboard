@@ -1,3 +1,8 @@
+"""Tests that scan-stage updates and final run status are saved to SQLite.
+
+These checks help identify regressions in the progress information shown for a scan.
+"""
+
 import gc
 import sqlite3
 import tempfile

@@ -85,6 +85,20 @@
     color: var(--aranca-blue-soft);
     border: 1px solid rgba(96, 165, 250, 0.35);
   }
+
+  .evidence-card {
+    padding: 12px 14px;
+    border-radius: 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+  }
+
+  .evidence-excerpt {
+    margin: 8px 0 0;
+    padding-left: 12px;
+    border-left: 2px solid var(--aranca-blue);
+    color: var(--text-secondary);
+  }
 </style>
 
 <div class="panel">
@@ -102,7 +116,7 @@
       <div>
         <label for="region">Region Scope (for Daily Brief)</label>
         <select id="region" name="region">
-          <option value="All"{% if region_scope == 'All' %} selected{% endif %}>All Regions</option>
+          <option value="All" {% if region_scope =='All' %} selected{% endif %}>All Regions</option>
           {% for r in regions %}
             <option value="{{ r }}"{% if region_scope == r %} selected{% endif %}>{{ r }}</option>
           {% endfor %}
@@ -123,6 +137,61 @@
     <div id="qaFormattedContainer" class="qa-rich-output" style="margin-top: 12px;"></div>
     <pre id="qaRawSource" style="display: none;">{{ qa_answer }}</pre>
 
+    {% if cited_evidence %}
+      <details class="panel-subtle" style="margin-top: 18px;">
+        <summary style="cursor: pointer; font-weight: 600;">
+          Evidence used ({{ cited_evidence|length }} numbered article passage(s))
+        </summary>
+        <p class="muted" style="margin: 8px 0 12px;">
+          Short excerpts from retrieved sources. Full-text evidence is labeled; fallback results use stored event summaries.
+        </p>
+        <div style="display: grid; gap: 10px;">
+          {% for item in cited_evidence %}
+            <article class="evidence-card">
+              <div>
+                <span class="cite-tag">Source {{ item.source_index }}</span>
+                {% if item.extraction_status == 'FULL_TEXT' %}
+                  <span class="pill pill-approved">Full article text</span>
+                {% else %}
+                  <span class="pill pill-pending">Fallback evidence</span>
+                {% endif %}
+              </div>
+              <div style="margin-top: 6px; font-weight: 500;">{{ item.title }}</div>
+              <p class="muted" style="margin: 4px 0 0;">
+                {{ item.company }} · {{ item.region }} · Reported date: {{ item.published_date or 'unavailable' }}
+              </p>
+              <blockquote class="evidence-excerpt">{{ item.excerpt }}</blockquote>
+              {% if is_safe_http_url(item.source_url) %}
+                <div style="margin-top: 8px; font-size: 0.84rem;">
+                  <a href="{{ item.source_url }}" target="_blank" rel="noopener noreferrer" style="color: var(--aranca-blue-soft);">
+                    Open Publisher Article ↗
+                  </a>
+                  {% if item.source_urls|length > 1 %}
+                    <details style="margin-top: 8px;">
+                      <summary class="muted" style="cursor: pointer;">
+                        {{ item.source_urls|length }} publisher copies tracked
+                      </summary>
+                      <ul style="margin: 6px 0 0; padding-left: 20px;">
+                        {% for source_url in item.source_urls %}
+                          {% if is_safe_http_url(source_url) %}
+                            <li>
+                              <a href="{{ source_url }}" target="_blank" rel="noopener noreferrer" style="color: var(--aranca-blue-soft);">
+                                Publisher copy {{ loop.index }} ↗
+                              </a>
+                            </li>
+                          {% endif %}
+                        {% endfor %}
+                      </ul>
+                    </details>
+                  {% endif %}
+                </div>
+              {% endif %}
+            </article>
+          {% endfor %}
+        </div>
+      </details>
+    {% endif %}
+
     {% if cited_events %}
       <div class="panel-subtle" style="margin-top: 18px;">
         <strong>Referenced Signals ({{ cited_events|length }} matched)</strong>
@@ -130,8 +199,13 @@
           {% for ev in cited_events[:6] %}
             <div style="padding: 12px 14px; border-radius: 8px; background: var(--bg-surface); border: 1px solid var(--border);">
               <div style="font-size: 0.9rem;">
-                <span class="pill">Source {{ loop.index }}</span>
-                <strong>{{ ev.company }}</strong> · <span class="muted">{{ ev.region }} · {{ ev.published_date }}</span>
+                <span class="pill">Source {{ ev.source_index }}</span>
+                {% if ev.evidence_status == 'EVENT_SUMMARY_FALLBACK' %}
+                  <span class="pill pill-pending">Event summary fallback</span>
+                {% else %}
+                  <span class="pill pill-approved">Article + summary</span>
+                {% endif %}
+                <strong>{{ ev.company }}</strong> · <span class="muted">{{ ev.region }} · Reported date: {{ ev.published_date or 'unavailable' }}</span>
               </div>
               <div style="margin-top: 6px; font-weight: 500;">{{ ev.title }}</div>
               {% if ev.executive_summary %}

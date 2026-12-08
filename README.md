@@ -1,70 +1,91 @@
 # Aranca Growth Advisory — Competitive Intelligence Platform
 
-An AI-assisted Competitive Intelligence (CI) platform built for **Aranca Growth Advisory** to monitor competitor moves across **US, KSA, UAE, India, and Japan**, screen and extract structured signals, support human-in-the-loop (HITL) review, and generate Practice Leader (PL) briefings and commercial ideation.
+An AI-assisted competitive intelligence workspace for **Aranca Growth Advisory**. It monitors competitor news across **US, KSA, UAE, India, and Japan**, turns relevant coverage into structured business signals, supports human review, and helps Practice Leaders explore evidence and generate briefings.
+
+## What the application does
+
+The project has four connected workflows:
+
+1. **Prepare the knowledge base:** Load the Aranca profile and competitor watchlist; optionally add sample events or run a baseline scan.
+2. **Run a live scan:** Collect news, screen it, check duplicates, extract signals, and save the results.
+3. **Review and manage intelligence:** Approve or reject pending signals, resolve possible duplicate articles, manage competitors, and upload reference documents.
+4. **Ask and brief:** Search intelligence with Hybrid Q&A or generate a regional Daily Brief from approved signals.
 
 ## Key Features
 
-* **Multi-Region Watchlist & Feed Collection:** Tracks active competitors across `US`, `KSA`, `UAE`, `India`, and `Japan` via Google News RSS and DuckDuckGo news (`ddgs`), with safe URL validation (`robots.txt` and SSRF checks) and selective article enrichment via `trafilatura`.
+* **Multi-region monitoring:** Scan active competitors in the US, KSA, UAE, India, and Japan using Google News RSS and DuckDuckGo news search.
+* **Staged live-scan pipeline:** Collect articles; canonicalize URLs and skip previously processed items; screen titles and snippets for relevance and materiality; compare candidates with recent events; safely fetch article text; detect exact and near-duplicate article content; extract structured signals; and save results with processing status.
+* **Two levels of duplicate handling:** URL and event-level semantic checks reduce repeat stories. Normalized article-text hashes catch exact copies; word-shingle similarity can auto-merge strong matches or send uncertain matches to the duplicate-review queue.
+* **Human review:** Review pending signals before briefing use. Compare possible duplicate articles and choose whether to merge them or keep both.
+* **Article-aware Hybrid Q&A:** Search indexed article passages and event summaries with FTS5 and vector similarity, combine rankings with Reciprocal Rank Fusion (RRF), and return answers with citations and evidence excerpts. It searches approved signals first and can fall back to pending signals only when no approved signals are available.
+* **Daily Briefs:** Create structured regional highlights and recommended actions from approved signals.
+* **Reference documents:** Upload PDF, TXT, or Markdown documents. Uploaded signals enter `PENDING_REVIEW` so a person can verify them before use.
+* **Signal Radar and exports:** Filter by competitor, region, and tracking pillar; search signals; expand their details; and export formula-safe CSV.
+* **SQLite storage:** Keep signals, run records, article content, chunks, embeddings, and full-text indexes together in a local SQLite database.
 
-* **LangGraph Ingestion Pipeline (`collect` → `gate_and_dedupe` → `extract_and_store`):**
-
-  * **URL & Semantic Deduplication:** Canonicalizes URLs, checks `seen_urls`, generates sentence-transformer embeddings (`all-MiniLM-L6-v2`), and merges near-duplicate stories into existing events.
-
-  * **Batch Gating & Materiality Scoring:** Screens fresh articles for relevance and strategic materiality (`1/5` to `5/5`).
-
-  * **Structured Extraction & Grounding Check:** Extracts `tracking_pillar`, `aranca_segment`, `executive_summary`, and `strategic_implication`, routing low-confidence, lower-materiality, or unverified-number items to `PENDING_REVIEW`.
-
-* **SQLite + WAL + FTS5 + Hybrid Retrieval:** Stores events, active competitors, run logs, and Aranca context in SQLite with Write-Ahead Logging (WAL) and an FTS5 full-text index.
-
-* **Flask Web Interface:**
-
-  * **Signal Radar (`/`):** Filter competitor records by competitor, region, tracking pillar, and FTS5 keyword search, inspect expandable cards, and export signals to a formula-safe CSV.
-
-  * **Review & Approvals (`/approvals`):** Approve, hold (`PENDING_REVIEW`), or reject extracted signals and uploaded documents.
-
-  * **Executive Briefing (`/briefing`):** Run **Hybrid Q&A** (FTS5 keyword search + cosine similarity + Reciprocal Rank Fusion) or generate a **Daily Executive Brief**.
-
-  * **Upload & Watchlist (`/manage`):** Add or update competitors in the watchlist and upload `.pdf`, `.txt`, or `.md` documents.
-
-## System Architecture & Workflow
+## End-to-end workflow
 
 ```
-Watchlist (competitors table)
-        │
-        ▼
-[1. Collect] ──▶ Google News RSS + DDGS + safe webpage enrichment (trafilatura)
-        │
-        ▼
-[2. Gate & Dedupe] ──▶ Canonical URL check + Batch LLM Gating + Embedding cosine similarity
-        │
-        ▼
-[3. Extract & Store] ──▶ Structured LLM Extraction + Grounding check + SQLite (WAL + FTS5 + Embeddings)
-        │
-        ▼
-[4. Review & Serve] ──▶ Flask UI (/ , /approvals , /briefing , /manage) + Hybrid Q&A + Daily Brief
+SEED / SETUP (one-time or when configuration changes)
+  Aranca profile + competitor watchlist + optional sample events
+                             |
+                             v
+LIVE SCAN
+  Active watchlist -> RSS/DDGS collection -> URL canonicalization and seen-URL check
+  -> relevance/materiality screening (title + snippet)
+  -> event-level semantic duplicate check
+  -> safe article fetch and text extraction
+  -> normalized-text hash check -> near-duplicate comparison
+  -> structured signal extraction and grounding checks
+  -> SQLite events, article text, chunks, embeddings, FTS5 index, and run status
+                             |
+                +------------+------------------+
+                v                               v
+        HUMAN REVIEW                  APPROVED INTELLIGENCE
+  Pending signals / possible                |
+  duplicate article decisions               +-- Signal Radar and CSV export
+                                             +-- Hybrid Q&A with cited evidence
+                                             +-- Regional Daily Brief
+
+UPLOAD PDF / TXT / MD -> extract text and create signal -> PENDING_REVIEW -> HUMAN REVIEW
 ```
 
-### How the Modules Fit Together
+The seed/setup path is separate from a live scan. The live scan is orchestrated as a LangGraph pipeline with four main nodes: `collect`, `gate_and_dedupe`, `enrich_articles`, and `extract_and_store`. Article content hashes are calculated from normalized article text—not from the headline. For implementation thresholds and migration instructions, see [Rebuilding stored article chunks](#rebuilding-stored-article-chunks).
+
+### Where to use each feature
+
+| Page | What you can do |
+|---|---|
+| **Signal Radar** (`/`) | Browse, filter, search, expand, and export saved signals. Start a scan and check its progress. |
+| **Review & Approvals** (`/approvals`) | Approve or reject pending signals; resolve possible duplicate articles as the same or distinct. |
+| **Executive Briefing** (`/briefing`) | Ask questions using Hybrid Q&A, inspect cited evidence, or generate a Daily Brief for a region. |
+| **Upload & Watchlist** (`/manage`) | Add competitors to the watchlist and upload PDF, TXT, or Markdown reference documents. |
+
+### How the modules fit together
 
 * **Ingestion & Security (`src/collectors.py`, `src/security.py`):** Fetches candidate coverage per active competitor, enforces SSRF and `robots.txt` checks, extracts full article text where safe, parses uploaded `.pdf`, `.txt`, and `.md` files, wraps untrusted text against prompt injection, and sanitizes CSV cells.
 
-* **Orchestration & LLM Routing (`src/graph.py`, `src/llm_client.py`, `src/prompts.py`, `src/schemas.py`):** Coordinates the LangGraph scan workflow, enforces Pydantic schemas, checks numeric grounding, and powers **Hybrid Q&A** and **Daily Briefs** using a primary Gemini model with a Groq fallback (`openai/gpt-oss-120b`).
+* **Orchestration & LLM Routing (`src/graph.py`, `src/llm_client.py`, `src/prompts.py`, `src/schemas.py`):** Coordinates the LangGraph scan, validates structured LLM output, checks numeric grounding, and powers Hybrid Q&A and Daily Briefs.
 
-* **Storage & Views (`src/database.py`, `app.py`, `templates/*.html`):** Manages SQLite WAL/FTS5 persistence and serves the Signal Radar, Approvals queue, Executive Briefing workspace, and Watchlist/Upload manager.
+* **Article indexing (`src/article_index.py`, `src/embeddings.py`):** Normalizes and hashes article text, compares near-duplicates, chunks article content, and creates embeddings for retrieval.
+
+* **Storage & Views (`src/database.py`, `app.py`, `templates/*.html`):** Manages SQLite persistence and serves the Signal Radar, Approvals queue, Executive Briefing workspace, and Watchlist/Upload manager.
 
 ## Project Structure
 
 ```
 ├── app.py                  # Flask routes, CSV export, scan/seed triggers, upload & watchlist handlers
 ├── scripts/
-│   └── seed_db.py          # Starter baseline event seeding helper for quick smoke testing
+│   ├── seed_db.py          # Load Aranca profile/watchlist and optionally seed or scan
+│   └── rechunk_articles.py # Rebuild article chunks and embeddings
 ├── src/
+│   ├── article_index.py    # Article text normalization, hashes, and near-duplicate checks
 │   ├── collectors.py       # RSS, DDGS, safe webpage text, and PDF/TXT/MD document extraction
 │   ├── config.py           # Environment configuration and logging setup
 │   ├── database.py         # SQLite schema, WAL/FTS5 triggers, CRUD, and query helpers
 │   ├── embeddings.py       # Sentence-transformer embeddings, cosine similarity, and RRF fusion
 │   ├── graph.py            # LangGraph scan workflow, Hybrid Q&A, and Daily Brief synthesis
-│   ├── llm_client.py       # Primary Gemini client with retries/circuit breaker + Groq fallback
+│   ├── llm_client.py       # LLM provider routing, retries, and fallback
 │   ├── prompts.py          # System instructions and prompt builders
 │   ├── schemas.py          # Pydantic models for articles, gating, extraction, and briefings
 │   └── security.py         # SSRF/robots checks, URL canonicalization, prompt wrapping, CSV escaping
@@ -96,13 +117,27 @@ Watchlist (competitors table)
    GEMINI_API_KEY=your_gemini_api_key
    GROQ_API_KEY=your_groq_api_key
    
-   PRIMARY_LLM_MODEL=gemini-3.5-flash-lite
-   FAST_GATE_MODEL=gemini-3.5-flash-lite
+   PRIMARY_LLM_PROVIDER=groq
+   PRIMARY_LLM_MODEL=gemini-3.1-flash-lite
+   FAST_GATE_MODEL=gemini-3.1-flash-lite
    FALLBACK_LLM_MODEL=openai/gpt-oss-120b
    EMBEDDING_MODEL=all-MiniLM-L6-v2
    ```
 
-3. **Run the Flask application:**
+   `PRIMARY_LLM_PROVIDER` controls routing (`groq` or `gemini`). The Gemini model variables
+   select the model used for Gemini calls regardless of provider order; `FALLBACK_LLM_MODEL`
+   is the Groq model name, including when Groq is primary. You can set the Gemini models to
+   `gemini-3.5-flash-lite` instead if that model's quota is preferable.
+
+3. **Initialize the database (optional for a fresh local setup):**
+
+   ```powershell
+   python -m scripts.seed_db --skip-live-aranca --seed-samples
+   ```
+
+   This loads the Aranca profile and competitor watchlist and adds sample events for trying the interface. Omit `--seed-samples` if you do not want sample data. To collect live competitor news during setup, add `--scan-baseline`; you can also start a scan later from Signal Radar.
+
+4. **Run the Flask application:**
 
    ```
    python app.py
@@ -110,42 +145,72 @@ Watchlist (competitors table)
 
    Open `http://127.0.0.1:5000` in your browser.
 
+## Running the tests
+
+The test suite checks article collection and deduplication, database/index behavior,
+scan progress and failure handling, LLM provider routing, and Hybrid Q&A evidence.
+Most tests use mocks or local temporary databases; a live scan still needs working
+provider keys, network access, and a configured watchlist.
+
+Install `pytest` in the active virtual environment if it is not already available:
+
+```powershell
+python -m pip install pytest
+python -m pytest
+```
+
+To run one test module while developing:
+
+```powershell
+python -m pytest tests/test_article_index.py
+```
+
+### Rebuilding stored article chunks
+
+Article chunks use LlamaIndex's sentence-aware splitter. After upgrading to this
+version, rebuild existing chunks and embeddings once so old and new chunking
+formats are not mixed:
+
+```powershell
+python -m scripts.rechunk_articles
+```
+
+Back up `data/intel.db` before running the migration. The script prepares all new
+chunks and embeddings before replacing the old chunk rows; if preparation fails,
+the existing chunk index remains unchanged.
+
+Article duplicate checks compare normalized-text hashes first, then use word-shingle
+similarity for near-copies. Scores at or above `0.95` are auto-merged; scores from
+`0.75` up to (but not including) `0.95` are held in the **Possible duplicate articles**
+review section; lower scores remain separate. Similarity is only compared for
+articles with at least 1,200 characters and a text-length ratio of at least `0.75`.
+Only approved events are used as automatic duplicate references.
+
+Article analysis runs in small LLM batches after fetching and duplicate checks. Set
+`ARTICLE_ANALYSIS_BATCH_SIZE` to adjust the number of unique articles analyzed per
+request (default `5`). Each result is linked by its batch index; missing results are
+retried individually so one incomplete batch does not silently drop an article.
+
 ## Hosting & GitHub Sharing
 
 * **Local / Internal Team Setup:** Ideal for running locally or on a small internal VM because it uses local SQLite storage and local sentence-transformer embeddings (`all-MiniLM-L6-v2`) with no external vector database required.
 
 * **Cloud Deployment:** When deploying to a cloud platform (such as Render, Railway, or a Linux VM), run with a production WSGI server (e.g., `gunicorn app:app`), configure environment variables in the hosting dashboard, and attach persistent disk storage so SQLite records and logs persist across restarts or redeploys.
 
+* **Testing a feature branch online:** Push the branch to GitHub and configure your hosting provider to deploy that branch as a separate preview/staging service. Keep production connected to `main`, and give the preview its own environment variables and database storage. GitHub Pages cannot run this Flask application; it hosts static files only.
+
 * **Repository Hygiene:** Keep `.env`, `.venv/`, `*.db*`, `*.log`, and `__pycache__/` in `.gitignore`, provide a `.env.example` with placeholder keys, and include sample outputs or UI snapshots in `docs/` when sharing the repository on GitHub.
 
-## Current Advantages, Limitations & Roadmap
+## Advantages and limitations
 
-### Advantages
+* **Traceable review:** Scans record run status; signals retain review status and source links; Q&A exposes the evidence passages used in its answer.
+* **Safety controls:** URL fetching includes SSRF and `robots.txt` checks; untrusted article text is wrapped for prompts; extracted numbers are checked against source text.
+* **Flexible retrieval:** Hybrid Q&A combines keyword and vector search, rather than relying on one retrieval method.
+* **Local-first deployment:** SQLite and local sentence-transformer embeddings work well for development and small deployments. A larger multi-user service may need managed database/vector infrastructure and a job scheduler.
+* **Data quality depends on inputs:** Results improve as the watchlist, collected coverage, approved signals, and reference documents grow. Sample seed events are for trying the application, not a substitute for live coverage.
 
-* **Safety & Auditability:** Includes SSRF/robots checks, prompt-injection wrapping, numeric grounding checks, HITL approval status, and run logging.
+### Possible future improvements
 
-* **Provider Fallback:** Automatic fallback to Groq (`openai/gpt-oss-120b`) helps keep runs completing when the primary Gemini endpoint experiences spikes or limits.
-
-* **Hybrid Retrieval:** Combines lexical FTS5 search with dense embedding similarity and Reciprocal Rank Fusion (RRF).
-- **Expandable Signal Radar (`/`):** Filter stored competitor records across competitor, region, tracking pillar, and FTS5 keyword search, with clickable cards to inspect summaries, strategic implications, and source links plus an `Expand All` / `Collapse All` toggle.
-- **Broad Watchlist Scanning & Hybrid Q&A:** Scans log active watchlist competitors and support baseline lookback windows for newly added firms, while Hybrid Q&A widens retrieval across stored events when filtered matches are limited.
-- **URL State Tracking (`PROCESSING`, `COMPLETED`, `IGNORED`, `RETRYABLE`):** Tracks article processing states so transient failures can retry on later scans, irrelevant items are marked `IGNORED`, duplicates and stored signals are marked `COMPLETED`, existing rows migrate safely as `COMPLETED`, and stale `PROCESSING` entries can be reclaimed after crashes.
-- **Explicit Gate-Failure Handling:** When structured gating returns no result, the pipeline keeps `gate_failed` separate from `materiality_score` instead of assigning a passing score, routing extracted items to `PENDING_REVIEW` without crashing the scan.
-- **SSRF Redirect Validation:** Validates redirect targets on every hop and blocks private, loopback, and link-local addresses while keeping public redirects working.
-### Limitations & Data Scope Notes
-
-* **Starter Seeding vs. Rich Ideation:** Starter sample events provide a small baseline for testing UI and retrieval; broader cross-region ideation across `US`, `KSA`, `UAE`, `India`, and `Japan` improves as you run wider scans, approve `PENDING_REVIEW` items, and upload reference documents.
-
-* **Single-Node SQLite & Local Embeddings:** Well-suited for local or small-team workflows, while larger multi-user deployments may eventually prefer managed PostgreSQL/pgvector and external job scheduling.
-
-### Planned Next Steps
-
-* **Watchlist Deactivation / Soft-Delete:** Add a control on **Upload & Watchlist** (`/manage`) to deactivate (`active = 0`) competitors so firms can be paused from future scans while keeping historical signals and run logs intact.
-
-* **Logs Viewer in the Web UI:** Add a dedicated logs view/tab in the Flask interface to inspect recent scan run logs and filtered application log entries directly from the browser.
-
-* **Admin Add-Ons & Operational Controls:** Add admin utilities such as Aranca context editor/management, scan lookback/quota controls, database retention/maintenance actions, and competitor watchlist coverage views.
-
-* **Broader Scan & Retrieval Coverage:** Expand multi-competitor scan coverage and Hybrid Q&A retrieval across active watchlist firms so newly added competitors and multi-region signals surface consistently for Practice Leader ideation.
-
-* **Model & Fallback Resilience:** Keep primary Gemini model settings and Groq fallback (`openai/gpt-oss-120b`) tuned for consistent structured extraction, Q&A, and daily briefing synthesis.
+* Add watchlist deactivation while retaining historical signals.
+* Add an in-app logs and scan-history viewer.
+* Add administrative controls for Aranca context, scan scope, and database maintenance.
